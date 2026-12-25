@@ -1,0 +1,133 @@
+name: Build RootHide & Rootless DEB
+
+on:
+  push:
+    branches: [main, "feat/**", "build/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-deb-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 25
+    env:
+      ROOTHIDE_THEOS: ${{ github.workspace }}/.build-tools/roothide-theos
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Show Xcode & iOS SDK info
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          xcrun --sdk iphoneos --show-sdk-path
+
+      - name: Cache roothide/theos & Homebrew tools
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ env.ROOTHIDE_THEOS }}
+            ~/Library/Caches/Homebrew
+          key: roothide-theos-${{ runner.os }}-${{ runner.arch }}-v1
+
+      - name: Install build dependencies & roothide/theos
+        run: |
+          set -euo pipefail
+          for formula in ldid dpkg xz; do
+            brew list "$formula" >/dev/null 2>&1 || brew install "$formula"
+          done
+
+          if [[ ! -d "$ROOTHIDE_THEOS/.git" ]]; then
+            git clone --depth 1 --recursive --shallow-submodules https://github.com/roothide/theos.git "$ROOTHIDE_THEOS"
+          fi
+
+      - name: Embed latest Safari UserScript into C header
+        run: python3 scripts/embed_assets.py
+
+      - name: Build RootHide package (iphoneos-arm64e)
+        run: |
+          set -euo pipefail
+          rm -rf .theos packages
+          mkdir -p dist
+          THEOS="$ROOTHIDE_THEOS" make clean package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=roothide
+
+          version="$(sed -n 's/^Version: //p' control | tr -d '[:space:]')"
+          built_deb="$(ls packages/*.deb | head -n 1)"
+          arch="$(dpkg-deb -f "$built_deb" Architecture)"
+          echo "Built RootHide DEB: $built_deb (Architecture: $arch)"
+          test "$arch" = "iphoneos-arm64e"
+
+          target_deb="dist/com.sneaky29.safarimangatranslator_${version}_roothide_iphoneos-arm64e.deb"
+          cp "$built_deb" "$target_deb"
+          dpkg-deb -I "$target_deb" > dist/ROOTHIDE_CONTROL.txt
+          dpkg-deb -c "$target_deb" > dist/ROOTHIDE_CONTENTS.txt
+
+      - name: Build Rootless package (iphoneos-arm64)
+        run: |
+          set -euo pipefail
+          rm -rf .theos packages
+          THEOS="$ROOTHIDE_THEOS" make clean package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless
+
+          version="$(sed -n 's/^Version: //p' control | tr -d '[:space:]')"
+          built_deb="$(ls packages/*.deb | head -n 1)"
+          arch="$(dpkg-deb -f "$built_deb" Architecture)"
+          echo "Built Rootless DEB: $built_deb (Architecture: $arch)"
+          test "$arch" = "iphoneos-arm64"
+
+          target_deb="dist/com.sneaky29.safarimangatranslator_${version}_rootless_iphoneos-arm64.deb"
+          cp "$built_deb" "$target_deb"
+
+      - name: Generate SHA-256 checksums & Release notes
+        id: meta
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^Version: //p' control | tr -d '[:space:]')"
+          (
+            cd dist
+            for f in *.deb; do
+              shasum -a 256 "$f" > "$f.sha256"
+            done
+          )
+          cat > dist/RELEASE_NOTES.md <<'EOF'
+          ## SafariMangaTranslator v__VERSION__
+
+          Tweak dịch truyện tranh (Manga / Manhwa / Manhua / Comic) trực tiếp thời gian thực khi lướt & dịch sẵn cả chap ngay trên **Safari** (xóa chữ gốc bảo toàn viền bóng thoại + vẽ font truyện tranh Tiếng Việt **Mali-Bold** nhúng sẵn).
+
+          ### 📦 Chọn đúng file `.deb` để cài qua Sileo / Zebra:
+          - **Dành cho máy Jailbreak RootHide (Dopamine-roothide / Bootstrap RootHide trên iPad Pro 2020 iOS 16.0):**
+            - `com.sneaky29.safarimangatranslator___VERSION___roothide_iphoneos-arm64e.deb`
+          - **Dành cho máy Jailbreak Rootless thường (Dopamine thường `/var/jb`):**
+            - `com.sneaky29.safarimangatranslator___VERSION___rootless_iphoneos-arm64.deb`
+          EOF
+          sed -i.bak "s/__VERSION__/${version}/g" dist/RELEASE_NOTES.md && rm -f dist/RELEASE_NOTES.md.bak
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: SafariMangaTranslator-${{ steps.meta.outputs.version }}-debs
+          path: dist/
+          if-no-files-found: error
+
+      - name: Publish GitHub Release (on main branch)
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag="v${{ steps.meta.outputs.version }}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" dist/*.deb dist/*.sha256 --clobber
+            gh release edit "$tag" --notes-file dist/RELEASE_NOTES.md
+          else
+            gh release create "$tag" dist/*.deb dist/*.sha256 \
+              --title "SafariMangaTranslator ${tag} (RootHide arm64e & Rootless)" \
+              --notes-file dist/RELEASE_NOTES.md
+          fi
