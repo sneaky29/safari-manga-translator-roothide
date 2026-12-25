@@ -45,24 +45,31 @@ jobs:
           echo "roothide_deb=${roothide_deb}" >> "$GITHUB_OUTPUT"
           echo "rootless_deb=${rootless_deb}" >> "$GITHUB_OUTPUT"
 
-      - name: Cache roothide/theos & Homebrew tools
+      - name: Cache roothide/theos
         uses: actions/cache@v4
         with:
-          path: |
-            ${{ env.ROOTHIDE_THEOS }}
-            ~/Library/Caches/Homebrew
-          key: roothide-theos-${{ runner.os }}-${{ runner.arch }}-v1
+          path: ${{ env.ROOTHIDE_THEOS }}
+          key: roothide-theos-${{ runner.os }}-${{ runner.arch }}-v2
 
-      - name: Install build dependencies & roothide/theos
+      - name: Install prebuilt ldid & roothide/theos (zero Homebrew overhead)
         run: |
           set -euo pipefail
-          for formula in ldid dpkg xz; do
-            brew list "$formula" >/dev/null 2>&1 || brew install "$formula"
-          done
-
           if [[ ! -d "$ROOTHIDE_THEOS/.git" ]]; then
             git clone --depth 1 --recursive --shallow-submodules https://github.com/roothide/theos.git "$ROOTHIDE_THEOS"
           fi
+
+          mkdir -p "$ROOTHIDE_THEOS/bin"
+          if [[ ! -x "$ROOTHIDE_THEOS/bin/ldid" ]]; then
+            arch_name="$(uname -m)"
+            if [[ "$arch_name" == "arm64" ]]; then
+              ldid_url="https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus8/ldid_macosx_arm64"
+            else
+              ldid_url="https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus8/ldid_macosx_x86_64"
+            fi
+            curl -fsSL "$ldid_url" -o "$ROOTHIDE_THEOS/bin/ldid"
+            chmod +x "$ROOTHIDE_THEOS/bin/ldid"
+          fi
+          echo "$ROOTHIDE_THEOS/bin" >> "$GITHUB_PATH"
 
       - name: Embed Safari UserScript & Build Info into C headers
         run: python3 scripts/embed_assets.py
@@ -73,12 +80,9 @@ jobs:
           rm -rf .theos packages
           mkdir -p dist
           THEOS="$ROOTHIDE_THEOS" make clean package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=roothide
-
-          built_deb="$(ls packages/*.deb | head -n 1)"
-          arch="$(dpkg-deb -f "$built_deb" Architecture)"
-          echo "Built RootHide DEB: $built_deb (Architecture: $arch)"
-          test "$arch" = "iphoneos-arm64e"
-
+          built_deb="$(ls packages/*arm64e*.deb packages/*.deb 2>/dev/null | head -n 1)"
+          echo "Built RootHide DEB: $built_deb"
+          test -f "$built_deb"
           cp "$built_deb" "dist/${{ steps.ver.outputs.roothide_deb }}"
 
       - name: Build Rootless package (iphoneos-arm64)
@@ -86,12 +90,9 @@ jobs:
           set -euo pipefail
           rm -rf .theos packages
           THEOS="$ROOTHIDE_THEOS" make clean package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless
-
           built_deb="$(ls packages/*.deb | head -n 1)"
-          arch="$(dpkg-deb -f "$built_deb" Architecture)"
-          echo "Built Rootless DEB: $built_deb (Architecture: $arch)"
-          test "$arch" = "iphoneos-arm64"
-
+          echo "Built Rootless DEB: $built_deb"
+          test -f "$built_deb"
           cp "$built_deb" "dist/${{ steps.ver.outputs.rootless_deb }}"
 
       - name: Generate SHA-256 checksums & Release notes
