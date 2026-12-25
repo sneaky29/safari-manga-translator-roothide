@@ -1,4 +1,4 @@
-name: Build RootHide & Rootless DEB
+name: Build DEB & Publish Sileo Repo
 
 on:
   push:
@@ -7,15 +7,21 @@ on:
 
 permissions:
   contents: write
+  pages: write
+  id-token: write
 
 concurrency:
-  group: build-deb-${{ github.ref }}
+  group: build-and-sileo-repo-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  build:
+  build-deb:
     runs-on: macos-latest
     timeout-minutes: 25
+    outputs:
+      full_version: ${{ steps.ver.outputs.full_version }}
+      roothide_deb: ${{ steps.ver.outputs.roothide_deb }}
+      rootless_deb: ${{ steps.ver.outputs.rootless_deb }}
     env:
       ROOTHIDE_THEOS: ${{ github.workspace }}/.build-tools/roothide-theos
 
@@ -23,11 +29,21 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Show Xcode & iOS SDK info
+      - name: Compute auto-incrementing Sileo package version
+        id: ver
         run: |
-          xcodebuild -version
-          xcrun --sdk iphoneos --show-sdk-version
-          xcrun --sdk iphoneos --show-sdk-path
+          set -euo pipefail
+          base_ver="$(sed -n 's/^Version: //p' control | tr -d '[:space:]')"
+          full_ver="${base_ver}.${GITHUB_RUN_NUMBER}"
+          sed -i.bak "s/^Version: .*/Version: ${full_ver}/" control && rm -f control.bak
+          echo "Stamped control Version: ${full_ver}"
+
+          roothide_deb="com.sneaky29.safarimangatranslator_${full_ver}_roothide_iphoneos-arm64e.deb"
+          rootless_deb="com.sneaky29.safarimangatranslator_${full_ver}_rootless_iphoneos-arm64.deb"
+
+          echo "full_version=${full_ver}" >> "$GITHUB_OUTPUT"
+          echo "roothide_deb=${roothide_deb}" >> "$GITHUB_OUTPUT"
+          echo "rootless_deb=${rootless_deb}" >> "$GITHUB_OUTPUT"
 
       - name: Cache roothide/theos & Homebrew tools
         uses: actions/cache@v4
@@ -48,7 +64,7 @@ jobs:
             git clone --depth 1 --recursive --shallow-submodules https://github.com/roothide/theos.git "$ROOTHIDE_THEOS"
           fi
 
-      - name: Embed latest Safari UserScript into C header
+      - name: Embed Safari UserScript & Build Info into C headers
         run: python3 scripts/embed_assets.py
 
       - name: Build RootHide package (iphoneos-arm64e)
@@ -58,16 +74,12 @@ jobs:
           mkdir -p dist
           THEOS="$ROOTHIDE_THEOS" make clean package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=roothide
 
-          version="$(sed -n 's/^Version: //p' control | tr -d '[:space:]')"
           built_deb="$(ls packages/*.deb | head -n 1)"
           arch="$(dpkg-deb -f "$built_deb" Architecture)"
           echo "Built RootHide DEB: $built_deb (Architecture: $arch)"
           test "$arch" = "iphoneos-arm64e"
 
-          target_deb="dist/com.sneaky29.safarimangatranslator_${version}_roothide_iphoneos-arm64e.deb"
-          cp "$built_deb" "$target_deb"
-          dpkg-deb -I "$target_deb" > dist/ROOTHIDE_CONTROL.txt
-          dpkg-deb -c "$target_deb" > dist/ROOTHIDE_CONTENTS.txt
+          cp "$built_deb" "dist/${{ steps.ver.outputs.roothide_deb }}"
 
       - name: Build Rootless package (iphoneos-arm64)
         run: |
@@ -75,20 +87,17 @@ jobs:
           rm -rf .theos packages
           THEOS="$ROOTHIDE_THEOS" make clean package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless
 
-          version="$(sed -n 's/^Version: //p' control | tr -d '[:space:]')"
           built_deb="$(ls packages/*.deb | head -n 1)"
           arch="$(dpkg-deb -f "$built_deb" Architecture)"
           echo "Built Rootless DEB: $built_deb (Architecture: $arch)"
           test "$arch" = "iphoneos-arm64"
 
-          target_deb="dist/com.sneaky29.safarimangatranslator_${version}_rootless_iphoneos-arm64.deb"
-          cp "$built_deb" "$target_deb"
+          cp "$built_deb" "dist/${{ steps.ver.outputs.rootless_deb }}"
 
       - name: Generate SHA-256 checksums & Release notes
-        id: meta
         run: |
           set -euo pipefail
-          version="$(sed -n 's/^Version: //p' control | tr -d '[:space:]')"
+          full_ver="${{ steps.ver.outputs.full_version }}"
           (
             cd dist
             for f in *.deb; do
@@ -98,21 +107,23 @@ jobs:
           cat > dist/RELEASE_NOTES.md <<'EOF'
           ## SafariMangaTranslator v__VERSION__
 
-          Tweak dịch truyện tranh (Manga / Manhwa / Manhua / Comic) trực tiếp thời gian thực khi lướt & dịch sẵn cả chap ngay trên **Safari** (xóa chữ gốc bảo toàn viền bóng thoại + vẽ font truyện tranh Tiếng Việt **Mali-Bold** nhúng sẵn).
+          ### 📲 Cài đặt & Cập nhật tự động qua Sileo (Khuyên dùng)
+          Thêm nguồn Sileo **1 lần duy nhất** (mỗi khi nâng cấp tính năng, vào Sileo bấm **Upgrade** là xong):
+          - Nguồn Sileo: `https://sneaky29.github.io/safari-manga-translator-roothide/`
+          - Mở nhanh trên iPad: [Trang thêm nguồn 1 chạm](https://sneaky29.github.io/safari-manga-translator-roothide/)
 
-          ### 📦 Chọn đúng file `.deb` để cài qua Sileo / Zebra:
-          - **Dành cho máy Jailbreak RootHide (Dopamine-roothide / Bootstrap RootHide trên iPad Pro 2020 iOS 16.0):**
+          ### 📦 Tải file `.deb` thủ công
+          - **RootHide (`iphoneos-arm64e` — Dopamine-roothide / Bootstrap iPadOS 16.0):**
             - `com.sneaky29.safarimangatranslator___VERSION___roothide_iphoneos-arm64e.deb`
-          - **Dành cho máy Jailbreak Rootless thường (Dopamine thường `/var/jb`):**
+          - **Rootless (`iphoneos-arm64` — Dopamine thường):**
             - `com.sneaky29.safarimangatranslator___VERSION___rootless_iphoneos-arm64.deb`
           EOF
-          sed -i.bak "s/__VERSION__/${version}/g" dist/RELEASE_NOTES.md && rm -f dist/RELEASE_NOTES.md.bak
-          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          sed -i.bak "s/__VERSION__/${full_ver}/g" dist/RELEASE_NOTES.md && rm -f dist/RELEASE_NOTES.md.bak
 
-      - name: Upload workflow artifacts
+      - name: Upload DEB build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: SafariMangaTranslator-${{ steps.meta.outputs.version }}-debs
+          name: debs-${{ steps.ver.outputs.full_version }}
           path: dist/
           if-no-files-found: error
 
@@ -122,12 +133,91 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          tag="v${{ steps.meta.outputs.version }}"
+          tag="v${{ steps.ver.outputs.full_version }}"
           if gh release view "$tag" >/dev/null 2>&1; then
             gh release upload "$tag" dist/*.deb dist/*.sha256 --clobber
-            gh release edit "$tag" --notes-file dist/RELEASE_NOTES.md
           else
             gh release create "$tag" dist/*.deb dist/*.sha256 \
-              --title "SafariMangaTranslator ${tag} (RootHide arm64e & Rootless)" \
+              --title "SafariMangaTranslator ${tag} (Sileo Repo + RootHide arm64e)" \
               --notes-file dist/RELEASE_NOTES.md
           fi
+
+  publish-sileo-repo:
+    if: github.ref == 'refs/heads/main'
+    needs: build-deb
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download built DEB packages
+        uses: actions/download-artifact@v4
+        with:
+          name: debs-${{ needs.build-deb.outputs.full_version }}
+          path: downloaded-debs
+
+      - name: Install APT repository tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq apt-utils dpkg-dev xz-utils bzip2 zstd
+
+      - name: Build Sileo APT Repository (_site)
+        run: |
+          set -euo pipefail
+          full_ver="${{ needs.build-deb.outputs.full_version }}"
+          roothide_deb="${{ needs.build-deb.outputs.roothide_deb }}"
+          rootless_deb="${{ needs.build-deb.outputs.rootless_deb }}"
+          updated_at="$(date -u '+%Y-%m-%d %H:%M UTC')"
+
+          rm -rf _site
+          mkdir -p _site/debs
+          cp -a repo/. _site/
+          rm -f _site/release.conf
+
+          cp "downloaded-debs/${roothide_deb}" "_site/debs/${roothide_deb}"
+          cp "downloaded-debs/${rootless_deb}" "_site/debs/${rootless_deb}"
+
+          # Stamp dynamic version metadata into index.html, sileodepiction.json, and version.json
+          sed -i "s/__VERSION__/${full_ver}/g" _site/index.html _site/sileodepiction.json
+          sed -i "s/__UPDATED_AT__/${updated_at}/g" _site/sileodepiction.json
+          sed -i "s/__ROOTHIDE_DEB__/${roothide_deb}/g" _site/index.html
+          sed -i "s/__ROOTLESS_DEB__/${rootless_deb}/g" _site/index.html
+
+          cat > _site/version.json <<EOF
+          {
+            "package": "com.sneaky29.safarimangatranslator",
+            "version": "${full_ver}",
+            "updated_at": "${updated_at}",
+            "repo_url": "https://sneaky29.github.io/safari-manga-translator-roothide/"
+          }
+          EOF
+
+          cd _site
+          dpkg-scanpackages -m debs /dev/null > Packages
+          grep -q "Architecture: iphoneos-arm64e" Packages
+          grep -q "Architecture: iphoneos-arm64$" Packages
+
+          gzip -9c Packages > Packages.gz
+          bzip2 -9c Packages > Packages.bz2
+          xz -9c Packages > Packages.xz
+          zstd -19 -q Packages -o Packages.zst
+
+          apt-ftparchive -c ../repo/release.conf release . > Release
+          touch .nojekyll
+          ls -lh _site/ 2>/dev/null || ls -lh .
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v4
+        with:
+          path: _site
+
+      - name: Deploy Sileo Repository to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

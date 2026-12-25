@@ -1,0 +1,56 @@
+{
+  "minVersion": "0.1",
+  "headerImage": "https://sneaky29.github.io/safari-manga-translator-roothide/banner.png",
+  "tintColor": "#EA582C",
+  "class": "DepictionTabView",
+  "tabs": [
+    {
+      "tabname": "Giới thiệu",
+      "class": "DepictionStackView",
+      "views": [
+        {
+          "class": "DepictionSubheaderView",
+          "useBoldText": true,
+          "title": "Dịch truyện tranh thời gian thực & dịch sẵn cả chap ngay trên Safari"
+        },
+        {
+          "class": "DepictionMarkdownView",
+          "markdown": "Tweak chuyên dụng cho **iPadOS / iOS 15.0 – 16.x+** (tối ưu chuẩn **RootHide `iphoneos-arm64e`** & **Rootless `iphoneos-arm64`**).\n\n- **Xóa chữ gốc thông minh v2:** Xóa sạch nét chữ Hàn/Nhật/Trung kể cả chữ đè trên đường kẻ khung tranh và quầng sáng SFX, bảo toàn viền bóng thoại.\n- **Căn tâm bóng thoại chính xác:** Tự dò vách trái–phải–trên–dưới của ô thoại, không gộp nhầm chữ SFX bên ngoài, vẽ font truyện tranh Tiếng Việt **Mali-Bold** nhúng sẵn.\n- **Hỗ trợ Grok AI (xAI), Gemini AI & Google Dịch miễn phí:** Tự nhận diện key `xai-...`, vượt mọi chặn CORS / Hotlink / Cloudflare của web truyện."
+        },
+        {
+          "class": "DepictionSeparatorView"
+        },
+        {
+          "class": "DepictionTableTextView",
+          "title": "Phiên bản mới nhất",
+          "text": "__VERSION__"
+        },
+        {
+          "class": "DepictionTableTextView",
+          "title": "Kiến trúc hỗ trợ",
+          "text": "RootHide (arm64e) & Rootless (arm64)"
+        },
+        {
+          "class": "DepictionTableTextView",
+          "title": "Cập nhật lúc",
+          "text": "__UPDATED_AT__"
+        }
+      ]
+    },
+    {
+      "tabname": "Cập nhật",
+      "class": "DepictionStackView",
+      "views": [
+        {
+          "class": "DepictionSubheaderView",
+          "useBoldText": true,
+          "title": "Phiên bản __VERSION__"
+        },
+        {
+          "class": "DepictionMarkdownView",
+          "markdown": "- **Tự động cập nhật Online qua Sileo:** Mỗi khi nâng cấp tính năng mới trên GitHub, mở Sileo sẽ báo bản cập nhật ngay.\n- **Hỗ trợ Grok API (xAI):** Thêm chế độ dịch Grok siêu tốc (`grok-4.20-non-reasoning`, `grok-4.3`, `grok-4.7` Vision) và nút tải danh sách model trực tiếp.\n- **Sửa triệt để xóa chữ & căn giữa ô thoại:** Xóa sạch chữ đè vạch chia khung và tách riêng chữ SFX ngoài bóng thoại."
+        }
+      ]
+    }
+  ]
+}

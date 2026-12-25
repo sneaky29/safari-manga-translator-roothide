@@ -1,0 +1,157 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>SafariMangaTranslator — Nguồn Sileo (RootHide & Rootless)</title>
+  <link rel="icon" href="./CydiaIcon.png" />
+  <style>
+    :root { color-scheme: dark; }
+    * { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", sans-serif; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background: radial-gradient(circle at top right, #3b1c12 0%, #121318 55%);
+      color: #f9fafb;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px 16px;
+    }
+    .card {
+      width: 100%;
+      max-width: 520px;
+      background: rgba(26, 28, 35, 0.9);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      border-radius: 26px;
+      padding: 28px 24px;
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+      backdrop-filter: blur(18px);
+      -webkit-backdrop-filter: blur(18px);
+      text-align: center;
+    }
+    .icon {
+      width: 84px;
+      height: 84px;
+      border-radius: 20px;
+      box-shadow: 0 10px 26px rgba(234, 88, 44, 0.4);
+      margin-bottom: 14px;
+    }
+    h1 { margin: 0 0 6px; font-size: 23px; font-weight: 800; }
+    .badge {
+      display: inline-block;
+      padding: 4px 12px;
+      border-radius: 99px;
+      background: rgba(234, 88, 44, 0.2);
+      color: #fb923c;
+      font-size: 13px;
+      font-weight: 700;
+      margin-bottom: 14px;
+    }
+    p { margin: 0 0 20px; font-size: 14.5px; line-height: 1.55; color: #d1d5db; }
+    .btn {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      width: 100%;
+      padding: 15px 18px;
+      border-radius: 15px;
+      text-decoration: none;
+      font-size: 16px;
+      font-weight: 700;
+      margin-bottom: 11px;
+      border: none;
+      cursor: pointer;
+      transition: transform 0.12s ease, opacity 0.15s;
+    }
+    .btn:active { transform: scale(0.97); }
+    .btn-sileo {
+      background: linear-gradient(145deg, #2dd4bf, #0d9488);
+      color: #042f2e;
+      box-shadow: 0 8px 22px rgba(13, 148, 136, 0.38);
+    }
+    .btn-zebra {
+      background: rgba(255, 255, 255, 0.1);
+      color: #f9fafb;
+      border: 1px solid rgba(255, 255, 255, 0.15);
+    }
+    .url-box {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      background: #14151a;
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      border-radius: 12px;
+      padding: 10px 12px;
+      margin-top: 8px;
+      font-size: 12.5px;
+      color: #9ca3af;
+      word-break: break-all;
+      text-align: left;
+    }
+    .copy-btn {
+      padding: 7px 12px;
+      border-radius: 9px;
+      border: none;
+      background: #ea582c;
+      color: #fff;
+      font-weight: 700;
+      font-size: 12px;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .debs {
+      margin-top: 18px;
+      padding-top: 16px;
+      border-top: 1px solid rgba(255, 255, 255, 0.1);
+      font-size: 12.5px;
+      color: #9ca3af;
+    }
+    .debs a {
+      color: #fb923c;
+      text-decoration: none;
+      font-weight: 600;
+      margin: 0 8px;
+    }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <img src="./CydiaIcon.png" alt="Icon" class="icon" />
+    <h1>SafariMangaTranslator</h1>
+    <div class="badge">Phiên bản mới nhất: v__VERSION__ • RootHide arm64e</div>
+    <p>
+      Nguồn APT tự động cập nhật trên <strong>Sileo / Zebra</strong>.<br />
+      Chỉ cần bấm thêm nguồn <strong>1 lần duy nhất</strong> — mỗi khi sửa tính năng mới, mở Sileo lên là có nút <strong>Cập nhật (Upgrade)</strong> ngay!
+    </p>
+
+    <a class="btn btn-sileo" href="sileo://source/https://sneaky29.github.io/safari-manga-translator-roothide/">
+      ➕ Thêm nguồn vào Sileo (1 chạm)
+    </a>
+
+    <a class="btn btn-zebra" href="zbra://sources/add/https://sneaky29.github.io/safari-manga-translator-roothide/">
+      ➕ Thêm nguồn vào Zebra
+    </a>
+
+    <div class="url-box">
+      <span style="flex:1" id="repoUrl">https://sneaky29.github.io/safari-manga-translator-roothide/</span>
+      <button class="copy-btn" onclick="copyRepo(this)">Sao chép</button>
+    </div>
+
+    <div class="debs">
+      Tải thủ công file .deb nếu cần:<br /><br />
+      <a href="./debs/__ROOTHIDE_DEB__">📦 RootHide (arm64e)</a> •
+      <a href="./debs/__ROOTLESS_DEB__">📦 Rootless (arm64)</a>
+    </div>
+  </div>
+
+  <script>
+    function copyRepo(btn) {
+      navigator.clipboard.writeText(document.getElementById('repoUrl').textContent.trim());
+      btn.textContent = 'Đã chép ✓';
+      setTimeout(() => (btn.textContent = 'Sao chép'), 2000);
+    }
+  </script>
+</body>
+</html>

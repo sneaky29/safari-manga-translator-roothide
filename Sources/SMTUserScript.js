@@ -807,7 +807,7 @@
   menuEl.className = 'menu';
   menuEl.innerHTML = `
     <div class="menu-hdr">
-      <span>DỊCH TRUYỆN v1.1</span>
+      <span>DỊCH TRUYỆN v__SMT_VERSION__</span>
       <span class="menu-engine-tag" id="engineTag">FREE</span>
     </div>
     <button class="m-btn" id="btnLive">
@@ -831,7 +831,7 @@
       <span class="m-sub" id="lblPick">Chọn</span>
     </button>
     <button class="m-btn" id="btnSettings">
-      <span>⚙️ Cài đặt Grok / Gemini & Font</span>
+      <span>⚙️ Cài đặt Grok / Sileo Update</span>
       <span class="m-sub">Mở</span>
     </button>
   `;
@@ -848,9 +848,20 @@
   modalBackdrop.innerHTML = `
     <div class="modal" id="settingsModal">
       <h3>
-        <span>⚙️ Cài đặt Dịch Truyện v1.1</span>
+        <span>⚙️ Cài đặt v__SMT_VERSION__</span>
         <button class="close-x" id="btnCloseModal">✕</button>
       </h3>
+
+      <div class="provider-box" style="border-color:rgba(45,212,191,0.35);background:rgba(13,148,136,0.10);">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+          <span style="font-size:13px;font-weight:700;color:#5EEAD4;">📦 Cập nhật Online qua Sileo</span>
+          <span style="font-size:11.5px;color:#9CA3AF;" id="lblUpdateState">Đang cài: v__SMT_VERSION__</span>
+        </div>
+        <div class="row">
+          <button class="btn-sm" id="btnOpenSileoPkg" style="flex:1;background:#0D9488;color:#fff;">🚀 Mở gói trong Sileo</button>
+          <button class="btn-sm" id="btnAddSileoRepo" style="background:#374151;">➕ Thêm nguồn</button>
+        </div>
+      </div>
 
       <div class="field">
         <label>Chế độ Nhận diện (OCR) & Dịch</label>
@@ -1247,6 +1258,29 @@
     populateSettingsForm();
     settingsOpen = true;
     modalBackdrop.classList.add('open');
+
+    try {
+      const up = await callNative({ action: 'checkUpdate' });
+      const lbl = $('lblUpdateState');
+      if (up && up.ok && lbl) {
+        if (up.hasUpdate) {
+          lbl.style.color = '#FBBF24';
+          lbl.style.fontWeight = '700';
+          lbl.textContent = `🔔 Có bản mới v${up.latest}!`;
+        } else {
+          lbl.style.color = '#4ADE80';
+          lbl.textContent = `✓ Mới nhất (v${up.installed})`;
+        }
+      }
+    } catch (_) {}
+  });
+
+  $('btnOpenSileoPkg').addEventListener('click', () => {
+    callNative({ action: 'openSileo', url: 'sileo://package/com.sneaky29.safarimangatranslator' });
+  });
+
+  $('btnAddSileoRepo').addEventListener('click', () => {
+    callNative({ action: 'openSileo', url: 'sileo://source/https://sneaky29.github.io/safari-manga-translator-roothide/' });
   });
 
   $('btnCloseModal').addEventListener('click', () => {

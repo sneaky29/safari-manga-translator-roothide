@@ -1,0 +1,13 @@
+{
+  "class": "FeaturedBannersView",
+  "itemSize": "{296, 148}",
+  "itemCornerRadius": 14,
+  "banners": [
+    {
+      "url": "https://sneaky29.github.io/safari-manga-translator-roothide/banner.png",
+      "title": "SafariMangaTranslator",
+      "package": "com.sneaky29.safarimangatranslator",
+      "hideShadow": false
+    }
+  ]
+}

@@ -5,6 +5,7 @@
 #import "SMTTranslatorService.h"
 #import "SMTImageProcessor.h"
 #import "SMTUserScript.h"
+#import "SMTBuildInfo.h"
 
 static const char kSMTAttachedControllerKey = 0;
 
@@ -127,6 +128,50 @@ static const char kSMTAttachedControllerKey = 0;
                 }
             });
         }];
+        return;
+    }
+
+    if ([action isEqualToString:@"checkUpdate"]) {
+        NSString *urlStr = [NSString stringWithFormat:@"https://sneaky29.github.io/safari-manga-translator-roothide/version.json?t=%.0f",
+                            [[NSDate date] timeIntervalSince1970]];
+        NSURL *u = [NSURL URLWithString:urlStr];
+        NSURLRequest *req = [NSURLRequest requestWithURL:u
+                                             cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                                         timeoutInterval:10.0];
+        [[[NSURLSession sharedSession] dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+            NSString *latest = nil;
+            if (data && !err) {
+                id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+                if ([json isKindOfClass:[NSDictionary class]] && [((NSDictionary *)json)[@"version"] isKindOfClass:[NSString class]]) {
+                    latest = ((NSDictionary *)json)[@"version"];
+                }
+            }
+            BOOL hasUpdate = (latest.length > 0 && ![latest isEqualToString:SMT_INSTALLED_VERSION] &&
+                              [latest compare:SMT_INSTALLED_VERSION options:NSNumericSearch] == NSOrderedDescending);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                replyHandler(@{
+                    @"ok": @(latest.length > 0),
+                    @"installed": SMT_INSTALLED_VERSION,
+                    @"latest": latest ?: SMT_INSTALLED_VERSION,
+                    @"hasUpdate": @(hasUpdate)
+                }, nil);
+            });
+        }] resume];
+        return;
+    }
+
+    if ([action isEqualToString:@"openSileo"]) {
+        NSString *schemeURL = [body[@"url"] isKindOfClass:[NSString class]] ? body[@"url"] : @"sileo://package/com.sneaky29.safarimangatranslator";
+        NSURL *target = [NSURL URLWithString:schemeURL];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (target && ([target.scheme isEqualToString:@"sileo"] || [target.scheme isEqualToString:@"zbra"])) {
+                [[UIApplication sharedApplication] openURL:target options:@{} completionHandler:^(BOOL success) {
+                    replyHandler(@{@"ok": @(success)}, nil);
+                }];
+            } else {
+                replyHandler(@{@"ok": @NO}, nil);
+            }
+        });
         return;
     }
 

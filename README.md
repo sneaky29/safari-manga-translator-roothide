@@ -2,6 +2,11 @@
 
 Tweak `.deb` dành cho **iPad / iPhone đã Jailbreak (iPadOS / iOS 15.0 – 16.x+)** — thiết kế tối ưu cho **iPad Pro 2020 (A12Z) iOS 16.0 Jailbreak RootHide**, giúp **dịch truyện tranh (Manhwa Hàn, Manga Nhật, Manhua Trung, Comic Anh) sang Tiếng Việt trực tiếp trên trình duyệt Safari**.
 
+### 🚀 Nguồn Sileo cập nhật Online tự động (1 chạm)
+- **Trang thêm nguồn 1 chạm trên iPad:** [https://sneaky29.github.io/safari-manga-translator-roothide/](https://sneaky29.github.io/safari-manga-translator-roothide/)
+- **URL nguồn APT Sileo / Zebra:** `https://sneaky29.github.io/safari-manga-translator-roothide/`
+- Chỉ cần thêm nguồn 1 lần duy nhất — mỗi khi nâng cấp tính năng mới trên repo, mở **Sileo** sẽ tự báo bản cập nhật mới (**Upgrade**) ngay!
+
 ---
 
 ## ✨ Tính năng nổi bật
