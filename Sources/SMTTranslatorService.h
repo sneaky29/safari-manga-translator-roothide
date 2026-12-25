@@ -17,19 +17,23 @@ NS_ASSUME_NONNULL_BEGIN
                   cookies:(nullable NSArray<NSHTTPCookie *> *)cookies
                completion:(void (^)(UIImage * _Nullable image, NSString * _Nullable error))completion;
 
-/// Translates pre-OCR'd text blocks in-place using Hybrid Gemini (or Custom OpenAI API), with optional fallback
+/// Translates pre-OCR'd text blocks in-place using Grok (xAI), Gemini, Custom OpenAI API, or Free Google
 - (void)translateBlocks:(NSArray<SMTTextBlock *> *)blocks
                settings:(SMTSettingsManager *)settings
              completion:(void (^)(BOOL success, NSString * _Nullable error))completion;
 
-/// Full Multimodal Gemini Vision: detects 2D text bounding boxes + translates to Vietnamese (supports vertical JP manga & tall strips)
-- (void)detectAndTranslateImageWithGeminiVision:(UIImage *)image
-                                       settings:(SMTSettingsManager *)settings
-                                     completion:(void (^)(NSArray<SMTTextBlock *> * _Nullable blocks, NSString * _Nullable error))completion;
+/// Full Multimodal AI Vision (Grok Vision / Gemini Vision / Custom Vision): detects 2D boxes + translates to Vietnamese
+- (void)detectAndTranslateImageWithAIVision:(UIImage *)image
+                                   settings:(SMTSettingsManager *)settings
+                                 completion:(void (^)(NSArray<SMTTextBlock *> * _Nullable blocks, NSString * _Nullable error))completion;
 
-/// Validates Gemini / Custom API key from Settings UI
+/// Validates Grok / Gemini / Custom API key from Settings UI
 - (void)verifyApiKeyWithSettings:(SMTSettingsManager *)settings
                       completion:(void (^)(BOOL valid, NSString *message))completion;
+
+/// Lists live available models from Grok / Gemini / Custom API key
+- (void)fetchAvailableModelsWithSettings:(SMTSettingsManager *)settings
+                              completion:(void (^)(NSArray<NSString *> * _Nullable models, NSString * _Nullable error))completion;
 
 @end
 

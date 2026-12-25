@@ -4,8 +4,8 @@
 NS_ASSUME_NONNULL_BEGIN
 
 typedef NS_ENUM(NSInteger, SMTEngineMode) {
-    SMTEngineModeHybridGemini = 0,   // Apple Vision OCR + Gemini contextual comic translation
-    SMTEngineModeFullGeminiVision = 1, // Gemini Multimodal 2D bbox + OCR + translation (great for vertical JP)
+    SMTEngineModeHybridAI = 0,       // Apple Vision OCR + AI (Grok / Gemini / Custom) contextual comic translation
+    SMTEngineModeFullAIVision = 1,   // Full Multimodal AI Vision 2D bbox + OCR + translation (Grok Vision / Gemini Vision)
     SMTEngineModeFreeGoogle = 2      // Apple Vision OCR + Google Translate (no API key needed)
 };
 
@@ -25,14 +25,24 @@ typedef NS_ENUM(NSInteger, SMTEngineMode) {
 + (instancetype)temporaryWithDictionary:(NSDictionary *)dict;
 
 @property (nonatomic, assign) SMTEngineMode engineMode;
+/// "grok", "gemini", or "custom"
+@property (nonatomic, copy) NSString *aiProvider;
+@property (nonatomic, copy) NSString *grokApiKey;
+@property (nonatomic, copy) NSString *grokModel;
 @property (nonatomic, copy) NSString *geminiApiKey;
 @property (nonatomic, copy) NSString *geminiModel;
-@property (nonatomic, copy) NSString *customApiBaseURL; // Optional OpenAI-compatible base URL
+@property (nonatomic, copy) NSString *customApiBaseURL;
+@property (nonatomic, copy) NSString *customApiKey;
+@property (nonatomic, copy) NSString *customModel;
 @property (nonatomic, copy) NSString *sourceLanguage;   // "auto", "ko", "ja", "zh", "en"
 @property (nonatomic, assign) BOOL uppercaseComicText;
 @property (nonatomic, assign) CGFloat fontScale;        // 0.8 - 1.35, default 1.0
 @property (nonatomic, assign) BOOL autoTranslateOnScroll;
+@property (nonatomic, assign) BOOL skipOutsideBubbleSFX;
 
+- (BOOL)hasActiveAIApiKey;
+- (NSString *)activeApiKey;
+- (NSString *)activeModelName;
 - (NSDictionary *)toDictionary;
 - (void)updateFromDictionary:(NSDictionary *)dict;
 @end

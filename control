@@ -1,6 +1,6 @@
 Package: com.sneaky29.safarimangatranslator
 Name: SafariMangaTranslator
-Version: 1.0.0
+Version: 1.1.0
 Architecture: iphoneos-arm64
 Description: Dịch truyện tranh (Manga/Manhwa/Manhua) trực tiếp thời gian thực khi lướt & dịch sẵn cả chap ngay trên Safari cho iPadOS/iOS 15-16+ (RootHide arm64e & Rootless). Tự xóa chữ gốc và vẽ font truyện tranh Tiếng Việt.
 Maintainer: sneaky29

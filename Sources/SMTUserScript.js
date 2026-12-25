@@ -15,19 +15,24 @@
     return bridge.postMessage(payload);
   }
 
-  // Per-element state stored in WeakMap inside defaultClientWorld (invisible to page scripts)
   const panelState = new WeakMap();
   const trackedElements = new Set();
 
   let settings = {
     engineMode: 2,
+    aiProvider: 'grok',
+    grokApiKey: '',
+    grokModel: 'grok-4.20-non-reasoning',
     geminiApiKey: '',
     geminiModel: 'gemini-2.5-flash',
     customApiBaseURL: '',
+    customApiKey: '',
+    customModel: 'gpt-4o-mini',
     sourceLanguage: 'auto',
     uppercaseComicText: true,
     fontScale: 1.0,
     autoTranslateOnScroll: false,
+    skipOutsideBubbleSFX: false,
   };
 
   let menuOpen = false;
@@ -38,7 +43,6 @@
   let batchRunning = false;
   let batchCancelRequested = false;
 
-  // Queue & concurrency pool (3 concurrent workers for smooth A12Z + network throughput)
   const MAX_CONCURRENCY = 3;
   const queue = [];
   let activeWorkers = 0;
@@ -54,6 +58,13 @@
     'data-echo',
     'data-cfsrc',
   ];
+
+  function hasActiveKey(s) {
+    const prov = s.aiProvider || 'grok';
+    if (prov === 'grok') return !!(s.grokApiKey && s.grokApiKey.length > 0);
+    if (prov === 'custom') return !!((s.customApiKey || s.grokApiKey || s.geminiApiKey || '').length > 0);
+    return !!(s.geminiApiKey && s.geminiApiKey.length > 0);
+  }
 
   function resolveImageUrl(img, forceUnlazy) {
     const st = panelState.get(img);
@@ -130,7 +141,6 @@
     if (nw >= 230 && nh >= 230) return true;
     if (nw > 0 && nh > 0 && (nw < 180 || nh < 140)) return false;
 
-    // For lazy-loaded images not yet fetched
     if (allowUnloadedLazy) {
       for (const attr of LAZY_ATTRS) {
         if (el.getAttribute(attr)) {
@@ -166,20 +176,7 @@
     });
   }
 
-  function setElementSpinner(el, active, errText) {
-    let st = panelState.get(el);
-    if (!st) {
-      st = {};
-      panelState.set(el, st);
-    }
-    if (!active) {
-      if (st.badge && st.badge.parentNode) {
-        st.badge.parentNode.removeChild(st.badge);
-      }
-      st.badge = null;
-      if (!errText) return;
-    }
-    // Lightweight corner indicator using fixed/relative positioning safely without breaking layout
+  function setElementSpinner(el, active) {
     el.style.transition = 'filter 0.18s ease';
     el.style.filter = active ? 'brightness(0.92)' : 'none';
   }
@@ -212,7 +209,6 @@
       return;
     }
 
-    // Preserve original srcset and picture <source> tags, and disarm site lazy-loaders
     if (st.origSrcAttr === undefined) {
       st.origSrcAttr = el.getAttribute('src') || '';
       st.origSrcset = el.getAttribute('srcset') || '';
@@ -240,6 +236,20 @@
       el.removeAttribute('srcset');
       el.setAttribute('src', dataUrl);
     }
+  }
+
+  function resetAllPanelsToOriginalForRetranslate() {
+    toggleShowOriginal(true);
+    for (const el of trackedElements) {
+      const st = panelState.get(el);
+      if (st) {
+        st.status = 'idle';
+        st.translatedDataUrl = '';
+      }
+    }
+    trackedElements.clear();
+    showingOriginal = false;
+    updateUIState();
   }
 
   function toggleShowOriginal(showOrig) {
@@ -319,7 +329,9 @@
       let imageBase64 = '';
 
       if (el.tagName === 'CANVAS') {
-        imageBase64 = el.toDataURL('image/jpeg', 0.90);
+        const origData = st.origCanvasData || el.toDataURL('image/jpeg', 0.90);
+        st.origCanvasData = origData;
+        imageBase64 = origData;
       } else {
         imageUrl = resolveImageUrl(el, true);
         if (!imageUrl) {
@@ -358,7 +370,7 @@
           showToast('⚠️ ' + res.error, 3200);
         }
       }
-    } catch (err) {
+    } catch (_) {
       setElementSpinner(el, false);
       st.status = 'error';
     } finally {
@@ -385,7 +397,6 @@
     }
   }
 
-  // Real-time IntersectionObserver (pre-translates ~2200px ahead of scroll!)
   let io = null;
   let mo = null;
 
@@ -408,7 +419,6 @@
     const panels = scanComicPanels(false);
     for (const p of panels) io.observe(p);
 
-    // Also immediately prioritize panels currently visible on screen
     const vh = window.innerHeight || 1024;
     for (const p of panels) {
       const r = p.getBoundingClientRect();
@@ -447,7 +457,6 @@
       mo.disconnect();
       mo = null;
     }
-    // Clear non-batch queued items
     for (let i = queue.length - 1; i >= 0; i--) {
       if (!queue[i].isBatch) {
         const st = panelState.get(queue[i].el);
@@ -458,7 +467,6 @@
     updateUIState();
   }
 
-  // Batch Pre-translate Whole Chapter
   function startBatchPretranslate() {
     if (batchRunning) {
       batchCancelRequested = true;
@@ -518,7 +526,6 @@
     updateUIState();
   }
 
-  // Single-image tap picker
   function onDocumentClickCapture(e) {
     if (!singlePickMode) return;
     if (hostEl && (e.target === hostEl || hostEl.contains(e.target))) return;
@@ -589,8 +596,8 @@
 
     .menu {
       position: fixed;
-      width: 268px;
-      background: rgba(22, 23, 28, 0.94);
+      width: 276px;
+      background: rgba(22, 23, 28, 0.95);
       backdrop-filter: blur(18px);
       -webkit-backdrop-filter: blur(18px);
       border: 1px solid rgba(255,255,255,0.14);
@@ -615,9 +622,9 @@
       font-weight: 600;
     }
     .menu-engine-tag {
-      padding: 2px 7px;
+      padding: 2px 8px;
       border-radius: 8px;
-      background: rgba(240, 100, 52, 0.2);
+      background: rgba(240, 100, 52, 0.22);
       color: #FB923C;
       font-size: 11px;
       font-weight: 700;
@@ -632,7 +639,7 @@
       color: #F3F4F6;
       padding: 11px 12px;
       border-radius: 12px;
-      font-size: 14px;
+      font-size: 13.8px;
       font-weight: 600;
       cursor: pointer;
       text-align: left;
@@ -691,7 +698,7 @@
       top: calc(18px + env(safe-area-inset-top, 0px));
       left: 50%;
       transform: translateX(-50%);
-      background: rgba(20, 22, 27, 0.94);
+      background: rgba(20, 22, 27, 0.95);
       color: #F9FAFB;
       padding: 10px 18px;
       border-radius: 14px;
@@ -710,7 +717,7 @@
     .modal-backdrop {
       position: fixed;
       inset: 0;
-      background: rgba(0,0,0,0.55);
+      background: rgba(0,0,0,0.6);
       backdrop-filter: blur(4px);
       -webkit-backdrop-filter: blur(4px);
       display: none;
@@ -722,8 +729,8 @@
     .modal-backdrop.open { display: flex; }
     .modal {
       width: 100%;
-      max-width: 440px;
-      max-height: 86vh;
+      max-width: 460px;
+      max-height: 88vh;
       overflow-y: auto;
       background: #18191E;
       color: #F3F4F6;
@@ -734,7 +741,7 @@
     }
     .modal h3 { margin: 0 0 14px; font-size: 17px; display: flex; justify-content: space-between; align-items: center; }
     .close-x { background: rgba(255,255,255,0.1); border: none; color: #fff; width: 30px; height: 30px; border-radius: 15px; font-size: 16px; cursor: pointer; }
-    .field { margin-bottom: 13px; }
+    .field { margin-bottom: 12px; }
     .field label { display: block; font-size: 12.5px; color: #D1D5DB; font-weight: 600; margin-bottom: 5px; }
     .field select, .field input[type="text"], .field input[type="password"] {
       width: 100%;
@@ -746,18 +753,26 @@
       font-size: 14px;
       outline: none;
     }
+    .provider-box {
+      padding: 12px;
+      border-radius: 14px;
+      background: rgba(255,255,255,0.04);
+      border: 1px solid rgba(255,255,255,0.1);
+      margin-bottom: 12px;
+    }
     .row { display: flex; gap: 8px; align-items: center; }
     .btn-sm {
-      padding: 9px 13px;
+      padding: 9px 12px;
       border-radius: 10px;
       border: none;
       background: #374151;
       color: #fff;
-      font-size: 13px;
+      font-size: 12.5px;
       font-weight: 600;
       cursor: pointer;
       white-space: nowrap;
     }
+    .btn-sm:active { opacity: 0.85; }
     .btn-primary {
       width: 100%;
       padding: 12px;
@@ -770,8 +785,8 @@
       cursor: pointer;
       margin-top: 6px;
     }
-    .hint { font-size: 11.5px; color: #9CA3AF; margin-top: 4px; line-height: 1.4; }
-    .switch-row { display: flex; justify-content: space-between; align-items: center; padding: 8px 0; }
+    .hint { font-size: 11.5px; color: #9CA3AF; margin-top: 5px; line-height: 1.4; }
+    .switch-row { display: flex; justify-content: space-between; align-items: center; padding: 7px 0; gap: 10px; }
   `;
 
   const fabEl = document.createElement('div');
@@ -792,7 +807,7 @@
   menuEl.className = 'menu';
   menuEl.innerHTML = `
     <div class="menu-hdr">
-      <span>DỊCH TRUYỆN SAFARI</span>
+      <span>DỊCH TRUYỆN v1.1</span>
       <span class="menu-engine-tag" id="engineTag">FREE</span>
     </div>
     <button class="m-btn" id="btnLive">
@@ -803,6 +818,10 @@
       <span id="lblBatchTitle">📥 Dịch sẵn cả chap</span>
       <span class="m-sub" id="lblBatchSub">1 chạm</span>
     </button>
+    <button class="m-btn" id="btnRetranslateAll">
+      <span>🔄 Dịch lại trang bằng AI mới</span>
+      <span class="m-sub">Làm mới</span>
+    </button>
     <button class="m-btn" id="btnToggleOrig">
       <span id="lblOrigTitle">👁️ Xem ảnh gốc</span>
       <span class="m-sub" id="lblOrigCount">0 ảnh</span>
@@ -812,7 +831,7 @@
       <span class="m-sub" id="lblPick">Chọn</span>
     </button>
     <button class="m-btn" id="btnSettings">
-      <span>⚙️ Cài đặt AI & Font chữ</span>
+      <span>⚙️ Cài đặt Grok / Gemini & Font</span>
       <span class="m-sub">Mở</span>
     </button>
   `;
@@ -829,33 +848,52 @@
   modalBackdrop.innerHTML = `
     <div class="modal" id="settingsModal">
       <h3>
-        <span>⚙️ Cài đặt Dịch Truyện (RootHide)</span>
+        <span>⚙️ Cài đặt Dịch Truyện v1.1</span>
         <button class="close-x" id="btnCloseModal">✕</button>
       </h3>
 
       <div class="field">
-        <label>Nguồn nhận diện (OCR) & Dịch thuật</label>
+        <label>Chế độ Nhận diện (OCR) & Dịch</label>
         <select id="selEngine">
-          <option value="0">⚡ Hybrid: Chip Apple OCR + Gemini AI (Khuyên dùng)</option>
-          <option value="1">👁️ Gemini Vision 100% (Đọc tốt Manga Nhật chữ dọc)</option>
+          <option value="0">⚡ Hybrid: Chip Apple OCR + AI (Grok / Gemini - Khuyên dùng)</option>
+          <option value="1">👁️ AI Vision 100% (Grok Vision / Gemini Vision - Đọc cả chữ dọc)</option>
           <option value="2">🆓 Miễn phí 100% (Chip Apple OCR + Google Dịch)</option>
         </select>
-        <div class="hint">Hybrid dùng Neural Engine A12Z lấy khung chữ siêu tốc + Gemini dịch ngữ cảnh truyện tranh tự nhiên.</div>
       </div>
 
       <div class="field">
-        <label>Gemini API Key (hoặc Custom API Key)</label>
-        <div class="row">
-          <input type="password" id="inpApiKey" placeholder="AIzaSy... (bỏ trống sẽ dùng chế độ Miễn phí)" autocomplete="off" />
-          <button class="btn-sm" id="btnToggleKey">Hiện</button>
-          <button class="btn-sm" id="btnTestKey">Test</button>
+        <label>Nhà cung cấp AI (AI Provider)</label>
+        <select id="selProvider">
+          <option value="grok">🚀 Grok AI (xAI - Dịch truyện Hàn/18+/Hành động cực mượt)</option>
+          <option value="gemini">✨ Google Gemini AI</option>
+          <option value="custom">🔌 Custom OpenAI-Compatible API</option>
+        </select>
+      </div>
+
+      <div class="provider-box">
+        <div class="field" id="wrapCustomBase" style="display:none;">
+          <label>Custom Base URL</label>
+          <input type="text" id="inpCustomBase" placeholder="https://api.openai.com/v1" autocomplete="off" />
         </div>
-        <div class="hint" id="keyTestStatus">Lấy key miễn phí tại aistudio.google.com. Key được lưu toàn cục trong Safari (đổi tên miền web truyện không bị mất).</div>
-      </div>
 
-      <div class="field">
-        <label>Model AI</label>
-        <input type="text" id="inpModel" placeholder="gemini-2.5-flash" />
+        <div class="field">
+          <label id="lblApiKeyTitle">Grok API Key (xAI)</label>
+          <div class="row">
+            <input type="password" id="inpApiKey" placeholder="xai-..." autocomplete="off" />
+            <button class="btn-sm" id="btnToggleKey">Hiện</button>
+            <button class="btn-sm" id="btnTestKey">Test</button>
+          </div>
+          <div class="hint" id="keyTestStatus">Dán key xai-... của Grok rồi bấm Test để kiểm tra trực tiếp.</div>
+        </div>
+
+        <div class="field" style="margin-bottom:2px;">
+          <label id="lblModelTitle">Model AI</label>
+          <div class="row" style="margin-bottom:6px;">
+            <select id="selModelPreset"></select>
+            <button class="btn-sm" id="btnFetchModels">🔄 Tải Model</button>
+          </div>
+          <input type="text" id="inpModel" placeholder="grok-4.20-non-reasoning" />
+        </div>
       </div>
 
       <div class="field">
@@ -875,12 +913,17 @@
       </div>
 
       <div class="switch-row">
-        <span style="font-size:13.5px;font-weight:600;">CHỮ IN HOA TRUYỆN TRANH</span>
+        <span style="font-size:13.3px;font-weight:600;">CHỮ IN HOA TRUYỆN TRANH</span>
         <input type="checkbox" id="chkUppercase" checked style="width:20px;height:20px;" />
       </div>
 
       <div class="switch-row">
-        <span style="font-size:13.5px;font-weight:600;">Tự bật "Vừa lướt vừa dịch" khi qua chap mới</span>
+        <span style="font-size:13.3px;font-weight:600;">Bỏ qua chữ SFX nhỏ nằm ngoài bóng thoại</span>
+        <input type="checkbox" id="chkSkipSFX" style="width:20px;height:20px;" />
+      </div>
+
+      <div class="switch-row">
+        <span style="font-size:13.3px;font-weight:600;">Tự bật "Vừa lướt vừa dịch" khi qua chap mới</span>
         <input type="checkbox" id="chkAutoScroll" style="width:20px;height:20px;" />
       </div>
 
@@ -902,14 +945,85 @@
   shadow.appendChild(toastEl);
   shadow.appendChild(modalBackdrop);
 
-  function mountRoot() {
-    if (!hostEl.isConnected && (document.body || document.documentElement)) {
-      (document.body || document.documentElement).appendChild(hostEl);
-    }
+  if (document.body || document.documentElement) {
+    (document.body || document.documentElement).appendChild(hostEl);
   }
-  mountRoot();
 
   const $ = (id) => shadow.getElementById(id);
+
+  const PRESET_MODELS = {
+    grok: [
+      { id: 'grok-4.20-non-reasoning', label: 'grok-4.20-non-reasoning (Siêu tốc - Khuyên dùng)' },
+      { id: 'grok-4.3', label: 'grok-4.3 (Nhanh, rẻ, 1M context)' },
+      { id: 'grok-4.7', label: 'grok-4.7 (Flagship mới nhất - Hỗ trợ cả Vision)' },
+      { id: 'grok-4.6', label: 'grok-4.6 (Flagship - Hỗ trợ cả Vision)' },
+      { id: 'latest', label: 'latest (Tự trỏ tới Grok mới nhất)' },
+    ],
+    gemini: [
+      { id: 'gemini-2.5-flash', label: 'gemini-2.5-flash (Khuyên dùng)' },
+      { id: 'gemini-2.5-flash-lite', label: 'gemini-2.5-flash-lite (Siêu nhanh)' },
+      { id: 'gemini-2.0-flash', label: 'gemini-2.0-flash' },
+    ],
+    custom: [
+      { id: 'gpt-4o-mini', label: 'gpt-4o-mini' },
+      { id: 'gpt-4.1-mini', label: 'gpt-4.1-mini' },
+      { id: 'deepseek-chat', label: 'deepseek-chat' },
+    ],
+  };
+
+  // Draft buffer per provider inside modal so switching tabs preserves keys
+  let draftKeys = { grok: '', gemini: '', custom: '' };
+  let draftModels = { grok: 'grok-4.20-non-reasoning', gemini: 'gemini-2.5-flash', custom: 'gpt-4o-mini' };
+  let activeModalProvider = 'grok';
+
+  function renderPresetOptions(prov, currentModel, dynamicList) {
+    const sel = $('selModelPreset');
+    sel.innerHTML = '';
+    const items = dynamicList
+      ? dynamicList.map((m) => ({ id: m, label: m }))
+      : (PRESET_MODELS[prov] || []);
+    let matched = false;
+    for (const item of items) {
+      const opt = document.createElement('option');
+      opt.value = item.id;
+      opt.textContent = item.label;
+      if (item.id === currentModel) {
+        opt.selected = true;
+        matched = true;
+      }
+      sel.appendChild(opt);
+    }
+    if (!matched && currentModel) {
+      const customOpt = document.createElement('option');
+      customOpt.value = currentModel;
+      customOpt.textContent = currentModel + ' (Đang chọn)';
+      customOpt.selected = true;
+      sel.insertBefore(customOpt, sel.firstChild);
+    }
+  }
+
+  function syncProviderSubform(newProv) {
+    activeModalProvider = newProv;
+    $('wrapCustomBase').style.display = newProv === 'custom' ? 'block' : 'none';
+    if (newProv === 'grok') {
+      $('lblApiKeyTitle').textContent = 'Grok API Key (xAI)';
+      $('inpApiKey').placeholder = 'xai-...';
+      $('keyTestStatus').textContent = 'Dán key xai-... của bạn rồi bấm Test (hoặc 🔄 Tải Model).';
+    } else if (newProv === 'gemini') {
+      $('lblApiKeyTitle').textContent = 'Google Gemini API Key';
+      $('inpApiKey').placeholder = 'AIzaSy...';
+      $('keyTestStatus').textContent = 'Lấy key miễn phí tại aistudio.google.com rồi bấm Test.';
+    } else {
+      $('lblApiKeyTitle').textContent = 'Custom Bearer API Key';
+      $('inpApiKey').placeholder = 'sk-...';
+      $('keyTestStatus').textContent = 'Hỗ trợ mọi dịch vụ tương thích OpenAI /v1/chat/completions.';
+    }
+    $('keyTestStatus').style.color = '#9CA3AF';
+    $('inpApiKey').value = draftKeys[newProv] || '';
+    const m = draftModels[newProv] || PRESET_MODELS[newProv][0].id;
+    $('inpModel').value = m;
+    renderPresetOptions(newProv, m, null);
+  }
 
   let toastTimer = null;
   function showToast(msg, ms = 2400) {
@@ -931,9 +1045,7 @@
       pillEl.classList.add('show');
       bar.style.width = '100%';
       txt.textContent = `✅ Đã dịch xong ${finishedCount} ảnh — Đọc tiếp`;
-      pillTimer = setTimeout(() => {
-        pillEl.classList.remove('show');
-      }, 4500);
+      pillTimer = setTimeout(() => pillEl.classList.remove('show'), 4500);
       return;
     }
     if (!batchRunning) {
@@ -947,24 +1059,21 @@
   }
 
   pillEl.addEventListener('click', () => {
-    if (batchRunning) {
-      startBatchPretranslate(); // toggles stop
-    } else {
-      pillEl.classList.remove('show');
-    }
+    if (batchRunning) startBatchPretranslate();
+    else pillEl.classList.remove('show');
   });
 
   function positionMenuNearFab() {
     const r = fabEl.getBoundingClientRect();
     const vw = window.innerWidth;
     const vh = window.innerHeight;
-    const menuW = 268;
+    const menuW = 276;
     let left = r.right - menuW;
     if (left < 12) left = 12;
     if (left + menuW > vw - 12) left = vw - menuW - 12;
 
     menuEl.style.left = left + 'px';
-    if (r.top > 320) {
+    if (r.top > 360) {
       menuEl.style.bottom = (vh - r.top + 10) + 'px';
       menuEl.style.top = 'auto';
     } else {
@@ -985,18 +1094,18 @@
 
     fabEl.classList.toggle('live', liveScrollActive);
 
-    const hasKey = settings.geminiApiKey && settings.geminiApiKey.length > 0;
+    const activeAI = settings.engineMode !== 2 && hasActiveKey(settings);
     let modeLabel = 'FREE';
-    if (settings.engineMode === 0 && hasKey) modeLabel = 'HYBRID AI';
-    else if (settings.engineMode === 1 && hasKey) modeLabel = 'VISION AI';
+    if (activeAI) {
+      const p = (settings.aiProvider || 'grok').toUpperCase();
+      modeLabel = settings.engineMode === 1 ? `${p} VISION` : `${p} AI`;
+    }
     $('engineTag').textContent = modeLabel;
 
-    const btnLive = $('btnLive');
-    btnLive.classList.toggle('active-green', liveScrollActive);
+    $('btnLive').classList.toggle('active-green', liveScrollActive);
     $('lblLive').textContent = liveScrollActive ? 'ĐANG BẬT' : 'TẮT';
 
-    const btnBatch = $('btnBatch');
-    btnBatch.classList.toggle('active-orange', batchRunning);
+    $('btnBatch').classList.toggle('active-orange', batchRunning);
     $('lblBatchTitle').textContent = batchRunning ? '⏹️ Dừng dịch sẵn chap' : '📥 Dịch sẵn cả chap';
     $('lblBatchSub').textContent = batchRunning ? `${batchDone}/${batchTotal}` : '1 chạm';
 
@@ -1012,7 +1121,6 @@
     if (menuOpen) positionMenuNearFab();
   }
 
-  // Draggable + Tap + Long-press FAB
   let dragStartX = 0, dragStartY = 0, fabOrigRight = 20, fabOrigBottom = 74;
   let moved = false, longPressTimer = null;
 
@@ -1029,7 +1137,7 @@
     longPressTimer = setTimeout(() => {
       longPressTimer = null;
       if (!moved) {
-        moved = true; // consume click
+        moved = true;
         if (liveScrollActive) {
           stopLiveScrollObserver();
           showToast('⏸️ Đã tắt Vừa lướt vừa dịch');
@@ -1075,7 +1183,6 @@
     }
   });
 
-  // Menu Actions
   $('btnLive').addEventListener('click', () => {
     if (liveScrollActive) {
       stopLiveScrollObserver();
@@ -1094,6 +1201,23 @@
     startBatchPretranslate();
   });
 
+  $('btnRetranslateAll').addEventListener('click', () => {
+    menuOpen = false;
+    resetAllPanelsToOriginalForRetranslate();
+    const vh = window.innerHeight || 1024;
+    const panels = scanComicPanels(false);
+    let count = 0;
+    for (const p of panels) {
+      const r = p.getBoundingClientRect();
+      if (r.bottom >= -400 && r.top <= vh + 1400) {
+        if (enqueuePanel(p, { forceRefresh: true, priority: true })) count++;
+      }
+    }
+    if (liveScrollActive) startLiveScrollObserver();
+    showToast(`🔄 Đang dịch lại ${count || 'các'} khung hình quanh màn hình bằng cấu hình mới!`);
+    updateUIState();
+  });
+
   $('btnToggleOrig').addEventListener('click', () => {
     if (trackedElements.size === 0) {
       showToast('Chưa có ảnh nào được dịch trên trang này.');
@@ -1109,7 +1233,7 @@
     menuOpen = false;
     if (singlePickMode) {
       document.addEventListener('click', onDocumentClickCapture, true);
-      showToast('👆 Hãy chạm vào bức ảnh truyện bạn muốn dịch');
+      showToast('👆 Hãy chạm vào bức ảnh truyện bạn muốn dịch lại');
     } else {
       document.removeEventListener('click', onDocumentClickCapture, true);
     }
@@ -1135,6 +1259,40 @@
       settingsOpen = false;
       modalBackdrop.classList.remove('open');
     }
+  });
+
+  $('selProvider').addEventListener('change', (e) => {
+    // Save current edits into draft buffer before switching tab
+    draftKeys[activeModalProvider] = $('inpApiKey').value.trim();
+    draftModels[activeModalProvider] = $('inpModel').value.trim();
+    syncProviderSubform(e.target.value);
+  });
+
+  $('selModelPreset').addEventListener('change', (e) => {
+    $('inpModel').value = e.target.value;
+    draftModels[activeModalProvider] = e.target.value;
+  });
+
+  $('inpApiKey').addEventListener('input', (e) => {
+    const val = e.target.value.trim();
+    draftKeys[activeModalProvider] = val;
+    // Auto-detect xai-... Grok key or AIza... Gemini key!
+    if (val.startsWith('xai-') && activeModalProvider !== 'grok' && activeModalProvider !== 'custom') {
+      draftKeys.grok = val;
+      $('selProvider').value = 'grok';
+      syncProviderSubform('grok');
+    } else if (val.startsWith('AIza') && activeModalProvider !== 'gemini') {
+      draftKeys.gemini = val;
+      $('selProvider').value = 'gemini';
+      syncProviderSubform('gemini');
+    }
+    if (val.length > 8 && $('selEngine').value === '2') {
+      $('selEngine').value = '0'; // Auto-upgrade from Free Google -> Hybrid AI!
+    }
+  });
+
+  $('inpModel').addEventListener('input', (e) => {
+    draftModels[activeModalProvider] = e.target.value.trim();
   });
 
   $('btnToggleKey').addEventListener('click', () => {
@@ -1166,9 +1324,34 @@
         statusEl.style.color = '#F87171';
         statusEl.textContent = '❌ ' + ((res && res.message) || 'Kiểm tra thất bại.');
       }
-    } catch (err) {
+    } catch (_) {
       statusEl.style.color = '#F87171';
       statusEl.textContent = '❌ Lỗi cầu nối Tweak.';
+    }
+  });
+
+  $('btnFetchModels').addEventListener('click', async () => {
+    const statusEl = $('keyTestStatus');
+    statusEl.style.color = '#FBBF24';
+    statusEl.textContent = '⏳ Đang tải danh sách Model từ tài khoản của bạn...';
+    const draft = readSettingsForm();
+    try {
+      const res = await callNative({ action: 'listModels', settings: draft });
+      if (res && res.ok && Array.isArray(res.models) && res.models.length > 0) {
+        const cur = $('inpModel').value.trim() || res.models[0];
+        const chosen = res.models.includes(cur) ? cur : res.models[0];
+        $('inpModel').value = chosen;
+        draftModels[activeModalProvider] = chosen;
+        renderPresetOptions(activeModalProvider, chosen, res.models);
+        statusEl.style.color = '#4ADE80';
+        statusEl.textContent = `✅ Đã tải ${res.models.length} model khả dụng! Hãy chọn ở danh sách bên dưới.`;
+      } else {
+        statusEl.style.color = '#F87171';
+        statusEl.textContent = '❌ ' + ((res && res.error) || 'Không tải được danh sách Model.');
+      }
+    } catch (_) {
+      statusEl.style.color = '#F87171';
+      statusEl.textContent = '❌ Lỗi khi gọi API danh sách Model.';
     }
   });
 
@@ -1189,36 +1372,59 @@
     settingsOpen = false;
     modalBackdrop.classList.remove('open');
     updateUIState();
-    showToast('✅ Đã lưu cài đặt Dịch Truyện!');
+    showToast('✅ Đã lưu cài đặt! Bấm "🔄 Dịch lại trang" nếu muốn áp dụng ngay cho ảnh cũ.');
   });
 
   function populateSettingsForm() {
+    draftKeys = {
+      grok: settings.grokApiKey || '',
+      gemini: settings.geminiApiKey || '',
+      custom: settings.customApiKey || '',
+    };
+    draftModels = {
+      grok: settings.grokModel || 'grok-4.20-non-reasoning',
+      gemini: settings.geminiModel || 'gemini-2.5-flash',
+      custom: settings.customModel || 'gpt-4o-mini',
+    };
+    const prov = settings.aiProvider || 'grok';
     $('selEngine').value = String(settings.engineMode ?? 2);
-    $('inpApiKey').value = settings.geminiApiKey || '';
-    $('inpModel').value = settings.geminiModel || 'gemini-2.5-flash';
+    $('selProvider').value = prov;
+    $('inpCustomBase').value = settings.customApiBaseURL || '';
+    syncProviderSubform(prov);
+
     $('selLang').value = settings.sourceLanguage || 'auto';
     const fs = settings.fontScale || 1.0;
     $('rngFontScale').value = String(fs);
     $('lblFontScale').textContent = Math.round(fs * 100) + '%';
     $('chkUppercase').checked = settings.uppercaseComicText !== false;
+    $('chkSkipSFX').checked = !!settings.skipOutsideBubbleSFX;
     $('chkAutoScroll').checked = !!settings.autoTranslateOnScroll;
   }
 
   function readSettingsForm() {
-    const key = $('inpApiKey').value.trim();
+    draftKeys[activeModalProvider] = $('inpApiKey').value.trim();
+    draftModels[activeModalProvider] = $('inpModel').value.trim();
+
     let mode = parseInt($('selEngine').value, 10);
-    // Auto-upgrade from Free -> Hybrid when user enters a Gemini API key for the first time
-    if (key.length > 0 && settings.geminiApiKey === '' && mode === 2) {
-      mode = 0;
+    const activeKey = draftKeys[activeModalProvider] || '';
+    if (activeKey.length > 0 && !hasActiveKey(settings) && mode === 2) {
+      mode = 0; // Auto-enable Hybrid AI once user pastes a key!
     }
+
     return {
       engineMode: mode,
-      geminiApiKey: key,
-      geminiModel: $('inpModel').value.trim() || 'gemini-2.5-flash',
-      customApiBaseURL: settings.customApiBaseURL || '',
+      aiProvider: activeModalProvider,
+      grokApiKey: draftKeys.grok || '',
+      grokModel: draftModels.grok || 'grok-4.20-non-reasoning',
+      geminiApiKey: draftKeys.gemini || '',
+      geminiModel: draftModels.gemini || 'gemini-2.5-flash',
+      customApiBaseURL: $('inpCustomBase').value.trim(),
+      customApiKey: draftKeys.custom || '',
+      customModel: draftModels.custom || 'gpt-4o-mini',
       sourceLanguage: $('selLang').value,
       fontScale: parseFloat($('rngFontScale').value) || 1.0,
       uppercaseComicText: $('chkUppercase').checked,
+      skipOutsideBubbleSFX: $('chkSkipSFX').checked,
       autoTranslateOnScroll: $('chkAutoScroll').checked,
     };
   }
@@ -1235,7 +1441,6 @@
     } catch (_) {}
   }
 
-  // Close menu when tapping outside on page
   document.addEventListener('pointerdown', (e) => {
     if (menuOpen && e.target !== hostEl) {
       menuOpen = false;
@@ -1243,11 +1448,9 @@
     }
   });
 
-  // Initialize from native settings
   refreshSettingsFromNative().then(() => {
     updateUIState();
     if (settings.autoTranslateOnScroll) {
-      // Only auto-start on pages that actually contain comic-sized images
       setTimeout(() => {
         if (scanComicPanels(true).length >= 2) {
           startLiveScrollObserver();

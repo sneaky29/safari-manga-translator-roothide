@@ -42,22 +42,33 @@ static NSString * const kSMTPrefsSuiteKey = @"com.sneaky29.safarimangatranslator
 - (instancetype)initWithStorage:(BOOL)useStorage {
     self = [super init];
     if (self) {
+        _engineMode = SMTEngineModeFreeGoogle;
+        _aiProvider = @"grok";
+        _grokApiKey = @"";
+        _grokModel = @"grok-4.20-non-reasoning";
+        _geminiApiKey = @"";
+        _geminiModel = @"gemini-2.5-flash";
+        _customApiBaseURL = @"";
+        _customApiKey = @"";
+        _customModel = @"gpt-4o-mini";
+        _sourceLanguage = @"auto";
+        _uppercaseComicText = YES;
+        _fontScale = 1.0;
+        _autoTranslateOnScroll = NO;
+        _skipOutsideBubbleSFX = NO;
+
         _defaults = useStorage ? [NSUserDefaults standardUserDefaults] : nil;
         NSDictionary *saved = _defaults ? [_defaults dictionaryForKey:kSMTPrefsSuiteKey] : nil;
         if (saved) {
             [self applyDictionary:saved persist:NO];
-        } else {
-            _engineMode = SMTEngineModeFreeGoogle;
-            _geminiApiKey = @"";
-            _geminiModel = @"gemini-2.5-flash";
-            _customApiBaseURL = @"";
-            _sourceLanguage = @"auto";
-            _uppercaseComicText = YES;
-            _fontScale = 1.0;
-            _autoTranslateOnScroll = NO;
         }
     }
     return self;
+}
+
+static NSString *smt_trim(id val) {
+    if (![val isKindOfClass:[NSString class]]) return @"";
+    return [(NSString *)val stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
 }
 
 - (void)applyDictionary:(NSDictionary *)dict persist:(BOOL)persist {
@@ -65,15 +76,46 @@ static NSString * const kSMTPrefsSuiteKey = @"com.sneaky29.safarimangatranslator
         NSInteger mode = [dict[@"engineMode"] integerValue];
         if (mode >= 0 && mode <= 2) _engineMode = (SMTEngineMode)mode;
     }
-    if ([dict[@"geminiApiKey"] isKindOfClass:[NSString class]]) {
-        _geminiApiKey = [(NSString *)dict[@"geminiApiKey"] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if ([dict[@"aiProvider"] isKindOfClass:[NSString class]]) {
+        NSString *p = smt_trim(dict[@"aiProvider"]).lowercaseString;
+        if ([p isEqualToString:@"grok"] || [p isEqualToString:@"gemini"] || [p isEqualToString:@"custom"]) {
+            _aiProvider = p;
+        }
     }
-    if ([dict[@"geminiModel"] isKindOfClass:[NSString class]]) {
-        NSString *m = [(NSString *)dict[@"geminiModel"] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (dict[@"grokApiKey"] != nil) {
+        _grokApiKey = smt_trim(dict[@"grokApiKey"]);
+    }
+    if (dict[@"grokModel"] != nil) {
+        NSString *m = smt_trim(dict[@"grokModel"]);
+        _grokModel = m.length > 0 ? m : @"grok-4.20-non-reasoning";
+    }
+    if (dict[@"geminiApiKey"] != nil) {
+        _geminiApiKey = smt_trim(dict[@"geminiApiKey"]);
+        // Smart auto-route if user pasted an xai-... Grok key into Gemini field
+        if ([_geminiApiKey hasPrefix:@"xai-"] && _grokApiKey.length == 0) {
+            _grokApiKey = _geminiApiKey;
+            _geminiApiKey = @"";
+            _aiProvider = @"grok";
+        }
+    }
+    if ([_grokApiKey hasPrefix:@"AIza"] && _geminiApiKey.length == 0) {
+        _geminiApiKey = _grokApiKey;
+        _grokApiKey = @"";
+        _aiProvider = @"gemini";
+    }
+    if (dict[@"geminiModel"] != nil) {
+        NSString *m = smt_trim(dict[@"geminiModel"]);
         _geminiModel = m.length > 0 ? m : @"gemini-2.5-flash";
     }
-    if ([dict[@"customApiBaseURL"] isKindOfClass:[NSString class]]) {
-        _customApiBaseURL = [(NSString *)dict[@"customApiBaseURL"] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (dict[@"customApiBaseURL"] != nil) {
+        _customApiBaseURL = smt_trim(dict[@"customApiBaseURL"]);
+    }
+    if (dict[@"customApiKey"] != nil) {
+        _customApiKey = smt_trim(dict[@"customApiKey"]);
+    }
+    if (dict[@"customModel"] != nil) {
+        NSString *m = smt_trim(dict[@"customModel"]);
+        _customModel = m.length > 0 ? m : @"gpt-4o-mini";
     }
     if ([dict[@"sourceLanguage"] isKindOfClass:[NSString class]]) {
         _sourceLanguage = dict[@"sourceLanguage"];
@@ -90,11 +132,29 @@ static NSString * const kSMTPrefsSuiteKey = @"com.sneaky29.safarimangatranslator
     if (dict[@"autoTranslateOnScroll"] != nil) {
         _autoTranslateOnScroll = [dict[@"autoTranslateOnScroll"] boolValue];
     }
+    if (dict[@"skipOutsideBubbleSFX"] != nil) {
+        _skipOutsideBubbleSFX = [dict[@"skipOutsideBubbleSFX"] boolValue];
+    }
 
-    // Auto-fallback to Free mode if user picked Gemini without key, or auto-upgrade if key just added
-    if (persist) {
+    if (persist && _defaults) {
         [_defaults setObject:[self toDictionary] forKey:kSMTPrefsSuiteKey];
     }
+}
+
+- (BOOL)hasActiveAIApiKey {
+    return [self activeApiKey].length > 0;
+}
+
+- (NSString *)activeApiKey {
+    if ([_aiProvider isEqualToString:@"grok"]) return _grokApiKey ?: @"";
+    if ([_aiProvider isEqualToString:@"custom"]) return _customApiKey.length > 0 ? _customApiKey : (_grokApiKey.length > 0 ? _grokApiKey : _geminiApiKey);
+    return _geminiApiKey ?: @"";
+}
+
+- (NSString *)activeModelName {
+    if ([_aiProvider isEqualToString:@"grok"]) return _grokModel.length > 0 ? _grokModel : @"grok-4.20-non-reasoning";
+    if ([_aiProvider isEqualToString:@"custom"]) return _customModel.length > 0 ? _customModel : @"gpt-4o-mini";
+    return _geminiModel.length > 0 ? _geminiModel : @"gemini-2.5-flash";
 }
 
 - (void)updateFromDictionary:(NSDictionary *)dict {
@@ -107,13 +167,19 @@ static NSString * const kSMTPrefsSuiteKey = @"com.sneaky29.safarimangatranslator
     @synchronized (self) {
         return @{
             @"engineMode": @(_engineMode),
+            @"aiProvider": _aiProvider ?: @"grok",
+            @"grokApiKey": _grokApiKey ?: @"",
+            @"grokModel": _grokModel ?: @"grok-4.20-non-reasoning",
             @"geminiApiKey": _geminiApiKey ?: @"",
             @"geminiModel": _geminiModel ?: @"gemini-2.5-flash",
             @"customApiBaseURL": _customApiBaseURL ?: @"",
+            @"customApiKey": _customApiKey ?: @"",
+            @"customModel": _customModel ?: @"gpt-4o-mini",
             @"sourceLanguage": _sourceLanguage ?: @"auto",
             @"uppercaseComicText": @(_uppercaseComicText),
             @"fontScale": @(_fontScale),
-            @"autoTranslateOnScroll": @(_autoTranslateOnScroll)
+            @"autoTranslateOnScroll": @(_autoTranslateOnScroll),
+            @"skipOutsideBubbleSFX": @(_skipOutsideBubbleSFX)
         };
     }
 }
@@ -139,9 +205,9 @@ static NSString * const kSMTPrefsSuiteKey = @"com.sneaky29.safarimangatranslator
     self = [super init];
     if (self) {
         _memCache = [[NSCache alloc] init];
-        _memCache.countLimit = 45; // Keep ~45 recent panels in RAM
+        _memCache.countLimit = 45;
         _ioQueue = dispatch_queue_create("com.sneaky29.smt.cache", DISPATCH_QUEUE_SERIAL);
-        _diskDir = [NSTemporaryDirectory() stringByAppendingPathComponent:@"SMTTranslatedPanels"];
+        _diskDir = [NSTemporaryDirectory() stringByAppendingPathComponent:@"SMTTranslatedPanelsV2"];
         [[NSFileManager defaultManager] createDirectoryAtPath:_diskDir
                                   withIntermediateDirectories:YES
                                                    attributes:nil
@@ -163,17 +229,20 @@ static NSString * const kSMTPrefsSuiteKey = @"com.sneaky29.safarimangatranslator
 
 + (NSString *)cacheKeyForImageID:(NSString *)imageID settings:(SMTSettingsManager *)settings {
     SMTEngineMode effectiveMode = settings.engineMode;
-    if ((effectiveMode == SMTEngineModeHybridGemini || effectiveMode == SMTEngineModeFullGeminiVision) &&
-        settings.geminiApiKey.length == 0) {
+    if (![settings hasActiveAIApiKey]) {
         effectiveMode = SMTEngineModeFreeGoogle;
     }
-    NSString *raw = [NSString stringWithFormat:@"v1|%@|m=%ld|model=%@|lang=%@|uc=%d|fs=%.2f",
+    NSString *provider = (effectiveMode == SMTEngineModeFreeGoogle) ? @"free" : (settings.aiProvider ?: @"grok");
+    NSString *model = (effectiveMode == SMTEngineModeFreeGoogle) ? @"gtx" : [settings activeModelName];
+    NSString *raw = [NSString stringWithFormat:@"v2|%@|m=%ld|prov=%@|model=%@|lang=%@|uc=%d|fs=%.2f|sfx=%d",
                      imageID ?: @"",
                      (long)effectiveMode,
-                     settings.geminiModel ?: @"",
+                     provider,
+                     model,
                      settings.sourceLanguage ?: @"auto",
                      settings.uppercaseComicText ? 1 : 0,
-                     settings.fontScale];
+                     settings.fontScale,
+                     settings.skipOutsideBubbleSFX ? 1 : 0];
     return [self sha256:raw];
 }
 
@@ -205,7 +274,6 @@ static NSString * const kSMTPrefsSuiteKey = @"com.sneaky29.safarimangatranslator
         NSString *path = [dir stringByAppendingPathComponent:[cacheKey stringByAppendingString:@".txt"]];
         [dataURL writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
 
-        // Cap disk cache at ~250 panels so Safari temp storage stays tidy
         NSArray<NSURL *> *files = [fm contentsOfDirectoryAtURL:[NSURL fileURLWithPath:dir]
                                     includingPropertiesForKeys:@[NSURLContentModificationDateKey]
                                                        options:NSDirectoryEnumerationSkipsHiddenFiles

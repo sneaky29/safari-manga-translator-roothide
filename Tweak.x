@@ -114,6 +114,22 @@ static const char kSMTAttachedControllerKey = 0;
         return;
     }
 
+    if ([action isEqualToString:@"listModels"]) {
+        NSDictionary *draft = [body[@"settings"] isKindOfClass:[NSDictionary class]] ? body[@"settings"] : @{};
+        SMTSettingsManager *tempSettings = [SMTSettingsManager temporaryWithDictionary:draft];
+        [[SMTTranslatorService shared] fetchAvailableModelsWithSettings:tempSettings
+                                                             completion:^(NSArray<NSString *> * _Nullable models, NSString * _Nullable err) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (models.count > 0) {
+                    replyHandler(@{@"ok": @YES, @"models": models}, nil);
+                } else {
+                    replyHandler(@{@"ok": @NO, @"error": err ?: @"Không lấy được danh sách Model."}, nil);
+                }
+            });
+        }];
+        return;
+    }
+
     if ([action isEqualToString:@"translateImage"]) {
         WKWebView *wv = message.webView;
         if (wv) {
