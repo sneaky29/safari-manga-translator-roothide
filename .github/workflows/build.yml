@@ -16,7 +16,7 @@ concurrency:
 
 jobs:
   build-deb:
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     timeout-minutes: 25
     outputs:
       full_version: ${{ steps.ver.outputs.full_version }}
