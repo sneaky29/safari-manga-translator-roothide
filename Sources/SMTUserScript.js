@@ -20,7 +20,10 @@
 
   let settings = {
     engineMode: 2,
-    aiProvider: 'grok',
+    aiProvider: 'teamsoclo',
+    teamSocloBaseURL: 'https://gpt.teamsoclo.site/v1',
+    teamSocloApiKey: '',
+    teamSocloModel: 'grok-4.7',
     grokApiKey: '',
     grokModel: 'grok-4.20-non-reasoning',
     geminiApiKey: '',
@@ -43,11 +46,11 @@
   let batchRunning = false;
   let batchCancelRequested = false;
 
-  const MAX_CONCURRENCY = 3;
   const queue = [];
   let activeWorkers = 0;
   let batchTotal = 0;
   let batchDone = 0;
+  let lastErrorToastAt = 0;
 
   const LAZY_ATTRS = [
     'data-src',
@@ -59,10 +62,20 @@
     'data-cfsrc',
   ];
 
+  function cleanKeyInput(raw) {
+    if (!raw) return '';
+    let s = String(raw).replace(/[\u200B-\u200D\uFEFF"']/g, '').trim();
+    if (s.toLowerCase().startsWith('bearer ')) {
+      s = s.slice(7).trim();
+    }
+    return s;
+  }
+
   function hasActiveKey(s) {
-    const prov = s.aiProvider || 'grok';
+    const prov = s.aiProvider || 'teamsoclo';
+    if (prov === 'teamsoclo') return !!(s.teamSocloApiKey && s.teamSocloApiKey.length > 0);
     if (prov === 'grok') return !!(s.grokApiKey && s.grokApiKey.length > 0);
-    if (prov === 'custom') return !!((s.customApiKey || s.grokApiKey || s.geminiApiKey || '').length > 0);
+    if (prov === 'custom') return !!((s.customApiKey || s.teamSocloApiKey || s.grokApiKey || s.geminiApiKey || '').length > 0);
     return !!(s.geminiApiKey && s.geminiApiKey.length > 0);
   }
 
@@ -366,8 +379,10 @@
         }
       } else {
         st.status = 'error';
-        if (!isBatch && res && res.error) {
-          showToast('⚠️ ' + res.error, 3200);
+        const now = Date.now();
+        if (res && res.error && now - lastErrorToastAt > 7500) {
+          lastErrorToastAt = now;
+          showToast('⚠️ ' + res.error, 3800);
         }
       }
     } catch (_) {
@@ -377,13 +392,18 @@
       if (isBatch && batchRunning) {
         batchDone++;
         updateBatchPill();
+        // Gentle 160ms pacing on large chapters (e.g. 100 panels) to respect TeamSocLo & Google RPM limits
+        if (batchTotal > 20) {
+          await new Promise((r) => setTimeout(r, 160));
+        }
       }
       updateUIState();
     }
   }
 
   function pumpQueue() {
-    while (activeWorkers < MAX_CONCURRENCY && queue.length > 0) {
+    const maxConc = batchRunning && batchTotal > 20 ? 2 : 3;
+    while (activeWorkers < maxConc && queue.length > 0) {
       const next = queue.shift();
       activeWorkers++;
       processSingleItem(next).finally(() => {
@@ -405,7 +425,7 @@
     if (!io) {
       io = new IntersectionObserver(
         (entries) => {
-          if (!liveScrollActive) return;
+          if (!liveScrollActive || batchRunning) return;
           for (const entry of entries) {
             if (entry.isIntersecting && isLikelyComicPanel(entry.target, true)) {
               enqueuePanel(entry.target, { priority: false });
@@ -419,11 +439,13 @@
     const panels = scanComicPanels(false);
     for (const p of panels) io.observe(p);
 
-    const vh = window.innerHeight || 1024;
-    for (const p of panels) {
-      const r = p.getBoundingClientRect();
-      if (r.bottom >= -200 && r.top <= vh + 900) {
-        enqueuePanel(p, { priority: true });
+    if (!batchRunning) {
+      const vh = window.innerHeight || 1024;
+      for (const p of panels) {
+        const r = p.getBoundingClientRect();
+        if (r.bottom >= -200 && r.top <= vh + 900) {
+          enqueuePanel(p, { priority: true });
+        }
       }
     }
 
@@ -596,7 +618,7 @@
 
     .menu {
       position: fixed;
-      width: 276px;
+      width: 278px;
       background: rgba(22, 23, 28, 0.95);
       backdrop-filter: blur(18px);
       -webkit-backdrop-filter: blur(18px);
@@ -729,7 +751,7 @@
     .modal-backdrop.open { display: flex; }
     .modal {
       width: 100%;
-      max-width: 460px;
+      max-width: 465px;
       max-height: 88vh;
       overflow-y: auto;
       background: #18191E;
@@ -868,42 +890,43 @@
         <select id="selEngine">
           <option value="0">⚡ Hybrid: Chip Apple OCR + AI (Grok / Gemini - Khuyên dùng)</option>
           <option value="1">👁️ AI Vision 100% (Grok Vision / Gemini Vision - Đọc cả chữ dọc)</option>
-          <option value="2">🆓 Miễn phí 100% (Chip Apple OCR + Google Dịch)</option>
+          <option value="2">🆓 Miễn phí 100% (Chip Apple OCR + Google Dịch 3 server)</option>
         </select>
       </div>
 
       <div class="field">
         <label>Nhà cung cấp AI (AI Provider)</label>
         <select id="selProvider">
-          <option value="grok">🚀 Grok AI (xAI - Dịch truyện Hàn/18+/Hành động cực mượt)</option>
-          <option value="gemini">✨ Google Gemini AI</option>
-          <option value="custom">🔌 Custom OpenAI-Compatible API</option>
+          <option value="teamsoclo">🔥 Grok API - TeamSocLo (gpt.teamsoclo.site/v1 — Key sk-...)</option>
+          <option value="grok">🚀 Grok Chính Hãng xAI (api.x.ai/v1 — Key xai-...)</option>
+          <option value="gemini">✨ Google Gemini AI (Key AIza...)</option>
+          <option value="custom">🔌 Custom OpenAI-Compatible API khác</option>
         </select>
       </div>
 
       <div class="provider-box">
-        <div class="field" id="wrapCustomBase" style="display:none;">
-          <label>Custom Base URL</label>
-          <input type="text" id="inpCustomBase" placeholder="https://api.openai.com/v1" autocomplete="off" />
+        <div class="field" id="wrapBaseUrl">
+          <label id="lblBaseUrlTitle">Base URL (Đã điền sẵn cho TeamSocLo)</label>
+          <input type="text" id="inpBaseUrl" placeholder="https://gpt.teamsoclo.site/v1" autocomplete="off" />
         </div>
 
         <div class="field">
-          <label id="lblApiKeyTitle">Grok API Key (xAI)</label>
+          <label id="lblApiKeyTitle">TeamSocLo Grok API Key (sk-...)</label>
           <div class="row">
-            <input type="password" id="inpApiKey" placeholder="xai-..." autocomplete="off" />
+            <input type="password" id="inpApiKey" placeholder="sk-..." autocomplete="off" />
             <button class="btn-sm" id="btnToggleKey">Hiện</button>
             <button class="btn-sm" id="btnTestKey">Test</button>
           </div>
-          <div class="hint" id="keyTestStatus">Dán key xai-... của Grok rồi bấm Test để kiểm tra trực tiếp.</div>
+          <div class="hint" id="keyTestStatus">Dán key sk-... (đã đổi từ mã CDK tại redeem.teamsoclo.site) rồi bấm Test.</div>
         </div>
 
         <div class="field" style="margin-bottom:2px;">
-          <label id="lblModelTitle">Model AI</label>
+          <label id="lblModelTitle">Model AI (Gói Grok TeamSocLo: grok-4.5, grok-4.6, grok-4.7)</label>
           <div class="row" style="margin-bottom:6px;">
             <select id="selModelPreset"></select>
             <button class="btn-sm" id="btnFetchModels">🔄 Tải Model</button>
           </div>
-          <input type="text" id="inpModel" placeholder="grok-4.20-non-reasoning" />
+          <input type="text" id="inpModel" placeholder="grok-4.7" />
         </div>
       </div>
 
@@ -963,12 +986,17 @@
   const $ = (id) => shadow.getElementById(id);
 
   const PRESET_MODELS = {
+    teamsoclo: [
+      { id: 'grok-4.7', label: 'grok-4.7 (Khuyên dùng - Flagship + Vision)' },
+      { id: 'grok-4.6', label: 'grok-4.6 (Nhanh & ổn định + Vision)' },
+      { id: 'grok-4.5', label: 'grok-4.5 (Tiết kiệm quota)' },
+    ],
     grok: [
-      { id: 'grok-4.20-non-reasoning', label: 'grok-4.20-non-reasoning (Siêu tốc - Khuyên dùng)' },
-      { id: 'grok-4.3', label: 'grok-4.3 (Nhanh, rẻ, 1M context)' },
-      { id: 'grok-4.7', label: 'grok-4.7 (Flagship mới nhất - Hỗ trợ cả Vision)' },
-      { id: 'grok-4.6', label: 'grok-4.6 (Flagship - Hỗ trợ cả Vision)' },
-      { id: 'latest', label: 'latest (Tự trỏ tới Grok mới nhất)' },
+      { id: 'grok-4.20-non-reasoning', label: 'grok-4.20-non-reasoning (xAI siêu tốc)' },
+      { id: 'grok-4.3', label: 'grok-4.3 (Nhanh, 1M context)' },
+      { id: 'grok-4.7', label: 'grok-4.7 (Flagship + Vision)' },
+      { id: 'grok-4.6', label: 'grok-4.6 (Flagship + Vision)' },
+      { id: 'latest', label: 'latest' },
     ],
     gemini: [
       { id: 'gemini-2.5-flash', label: 'gemini-2.5-flash (Khuyên dùng)' },
@@ -976,16 +1004,24 @@
       { id: 'gemini-2.0-flash', label: 'gemini-2.0-flash' },
     ],
     custom: [
+      { id: 'grok-4.7', label: 'grok-4.7' },
       { id: 'gpt-4o-mini', label: 'gpt-4o-mini' },
-      { id: 'gpt-4.1-mini', label: 'gpt-4.1-mini' },
       { id: 'deepseek-chat', label: 'deepseek-chat' },
     ],
   };
 
-  // Draft buffer per provider inside modal so switching tabs preserves keys
-  let draftKeys = { grok: '', gemini: '', custom: '' };
-  let draftModels = { grok: 'grok-4.20-non-reasoning', gemini: 'gemini-2.5-flash', custom: 'gpt-4o-mini' };
-  let activeModalProvider = 'grok';
+  let draftKeys = { teamsoclo: '', grok: '', gemini: '', custom: '' };
+  let draftModels = {
+    teamsoclo: 'grok-4.7',
+    grok: 'grok-4.20-non-reasoning',
+    gemini: 'gemini-2.5-flash',
+    custom: 'gpt-4o-mini',
+  };
+  let draftBases = {
+    teamsoclo: 'https://gpt.teamsoclo.site/v1',
+    custom: '',
+  };
+  let activeModalProvider = 'teamsoclo';
 
   function renderPresetOptions(prov, currentModel, dynamicList) {
     const sel = $('selModelPreset');
@@ -1015,20 +1051,35 @@
 
   function syncProviderSubform(newProv) {
     activeModalProvider = newProv;
-    $('wrapCustomBase').style.display = newProv === 'custom' ? 'block' : 'none';
-    if (newProv === 'grok') {
-      $('lblApiKeyTitle').textContent = 'Grok API Key (xAI)';
+    const showBase = newProv === 'teamsoclo' || newProv === 'custom';
+    $('wrapBaseUrl').style.display = showBase ? 'block' : 'none';
+
+    if (newProv === 'teamsoclo') {
+      $('lblBaseUrlTitle').textContent = 'Base URL (Mặc định TeamSocLo)';
+      $('inpBaseUrl').value = draftBases.teamsoclo || 'https://gpt.teamsoclo.site/v1';
+      $('lblApiKeyTitle').textContent = 'Grok API Key — TeamSocLo (sk-...)';
+      $('inpApiKey').placeholder = 'sk-... (đổi từ CDK tại redeem.teamsoclo.site)';
+      $('lblModelTitle').textContent = 'Model Grok (grok-4.7 / grok-4.6 / grok-4.5)';
+      $('keyTestStatus').textContent = 'Dán key sk-... của bạn rồi bấm Test (hoặc 🔄 Tải Model).';
+    } else if (newProv === 'grok') {
+      $('lblApiKeyTitle').textContent = 'Grok Chính Hãng xAI Key (xai-...)';
       $('inpApiKey').placeholder = 'xai-...';
-      $('keyTestStatus').textContent = 'Dán key xai-... của bạn rồi bấm Test (hoặc 🔄 Tải Model).';
+      $('lblModelTitle').textContent = 'Model xAI';
+      $('keyTestStatus').textContent = 'Dành cho key xai-... mua trực tiếp trên console.x.ai.';
     } else if (newProv === 'gemini') {
-      $('lblApiKeyTitle').textContent = 'Google Gemini API Key';
+      $('lblApiKeyTitle').textContent = 'Google Gemini API Key (AIza...)';
       $('inpApiKey').placeholder = 'AIzaSy...';
+      $('lblModelTitle').textContent = 'Model Gemini';
       $('keyTestStatus').textContent = 'Lấy key miễn phí tại aistudio.google.com rồi bấm Test.';
     } else {
+      $('lblBaseUrlTitle').textContent = 'Custom Base URL (có /v1)';
+      $('inpBaseUrl').value = draftBases.custom || '';
       $('lblApiKeyTitle').textContent = 'Custom Bearer API Key';
       $('inpApiKey').placeholder = 'sk-...';
-      $('keyTestStatus').textContent = 'Hỗ trợ mọi dịch vụ tương thích OpenAI /v1/chat/completions.';
+      $('lblModelTitle').textContent = 'Model AI';
+      $('keyTestStatus').textContent = 'Hỗ trợ mọi cổng OpenAI-compatible /v1/chat/completions.';
     }
+
     $('keyTestStatus').style.color = '#9CA3AF';
     $('inpApiKey').value = draftKeys[newProv] || '';
     const m = draftModels[newProv] || PRESET_MODELS[newProv][0].id;
@@ -1078,7 +1129,7 @@
     const r = fabEl.getBoundingClientRect();
     const vw = window.innerWidth;
     const vh = window.innerHeight;
-    const menuW = 276;
+    const menuW = 278;
     let left = r.right - menuW;
     if (left < 12) left = 12;
     if (left + menuW > vw - 12) left = vw - menuW - 12;
@@ -1108,7 +1159,7 @@
     const activeAI = settings.engineMode !== 2 && hasActiveKey(settings);
     let modeLabel = 'FREE';
     if (activeAI) {
-      const p = (settings.aiProvider || 'grok').toUpperCase();
+      const p = settings.aiProvider === 'teamsoclo' ? 'GROK' : (settings.aiProvider || 'grok').toUpperCase();
       modeLabel = settings.engineMode === 1 ? `${p} VISION` : `${p} AI`;
     }
     $('engineTag').textContent = modeLabel;
@@ -1295,10 +1346,18 @@
     }
   });
 
-  $('selProvider').addEventListener('change', (e) => {
-    // Save current edits into draft buffer before switching tab
-    draftKeys[activeModalProvider] = $('inpApiKey').value.trim();
+  function saveCurrentSubformDraft() {
+    draftKeys[activeModalProvider] = cleanKeyInput($('inpApiKey').value);
     draftModels[activeModalProvider] = $('inpModel').value.trim();
+    if (activeModalProvider === 'teamsoclo') {
+      draftBases.teamsoclo = $('inpBaseUrl').value.trim() || 'https://gpt.teamsoclo.site/v1';
+    } else if (activeModalProvider === 'custom') {
+      draftBases.custom = $('inpBaseUrl').value.trim();
+    }
+  }
+
+  $('selProvider').addEventListener('change', (e) => {
+    saveCurrentSubformDraft();
     syncProviderSubform(e.target.value);
   });
 
@@ -1307,11 +1366,21 @@
     draftModels[activeModalProvider] = e.target.value;
   });
 
+  $('inpBaseUrl').addEventListener('input', (e) => {
+    if (activeModalProvider === 'teamsoclo') draftBases.teamsoclo = e.target.value.trim();
+    else if (activeModalProvider === 'custom') draftBases.custom = e.target.value.trim();
+  });
+
   $('inpApiKey').addEventListener('input', (e) => {
-    const val = e.target.value.trim();
+    const val = cleanKeyInput(e.target.value);
     draftKeys[activeModalProvider] = val;
-    // Auto-detect xai-... Grok key or AIza... Gemini key!
-    if (val.startsWith('xai-') && activeModalProvider !== 'grok' && activeModalProvider !== 'custom') {
+
+    // Auto-route key prefix to the right provider!
+    if (val.startsWith('sk-') && (activeModalProvider === 'grok' || activeModalProvider === 'gemini')) {
+      draftKeys.teamsoclo = val;
+      $('selProvider').value = 'teamsoclo';
+      syncProviderSubform('teamsoclo');
+    } else if (val.startsWith('xai-') && activeModalProvider !== 'grok' && activeModalProvider !== 'custom') {
       draftKeys.grok = val;
       $('selProvider').value = 'grok';
       syncProviderSubform('grok');
@@ -1320,8 +1389,9 @@
       $('selProvider').value = 'gemini';
       syncProviderSubform('gemini');
     }
+
     if (val.length > 8 && $('selEngine').value === '2') {
-      $('selEngine').value = '0'; // Auto-upgrade from Free Google -> Hybrid AI!
+      $('selEngine').value = '0'; // Auto-upgrade from Free -> Hybrid AI
     }
   });
 
@@ -1367,18 +1437,18 @@
   $('btnFetchModels').addEventListener('click', async () => {
     const statusEl = $('keyTestStatus');
     statusEl.style.color = '#FBBF24';
-    statusEl.textContent = '⏳ Đang tải danh sách Model từ tài khoản của bạn...';
+    statusEl.textContent = '⏳ Đang tải danh sách Model từ key của bạn...';
     const draft = readSettingsForm();
     try {
       const res = await callNative({ action: 'listModels', settings: draft });
       if (res && res.ok && Array.isArray(res.models) && res.models.length > 0) {
-        const cur = $('inpModel').value.trim() || res.models[0];
+        const cur = $('inpModel').value.trim();
         const chosen = res.models.includes(cur) ? cur : res.models[0];
         $('inpModel').value = chosen;
         draftModels[activeModalProvider] = chosen;
         renderPresetOptions(activeModalProvider, chosen, res.models);
         statusEl.style.color = '#4ADE80';
-        statusEl.textContent = `✅ Đã tải ${res.models.length} model khả dụng! Hãy chọn ở danh sách bên dưới.`;
+        statusEl.textContent = `✅ Đã tải ${res.models.length} model (${res.models.slice(0, 4).join(', ')})!`;
       } else {
         statusEl.style.color = '#F87171';
         statusEl.textContent = '❌ ' + ((res && res.error) || 'Không tải được danh sách Model.');
@@ -1406,24 +1476,29 @@
     settingsOpen = false;
     modalBackdrop.classList.remove('open');
     updateUIState();
-    showToast('✅ Đã lưu cài đặt! Bấm "🔄 Dịch lại trang" nếu muốn áp dụng ngay cho ảnh cũ.');
+    showToast('✅ Đã lưu cài đặt! Bấm "🔄 Dịch lại trang" để áp dụng ngay.');
   });
 
   function populateSettingsForm() {
     draftKeys = {
+      teamsoclo: settings.teamSocloApiKey || '',
       grok: settings.grokApiKey || '',
       gemini: settings.geminiApiKey || '',
       custom: settings.customApiKey || '',
     };
     draftModels = {
+      teamsoclo: settings.teamSocloModel || 'grok-4.7',
       grok: settings.grokModel || 'grok-4.20-non-reasoning',
       gemini: settings.geminiModel || 'gemini-2.5-flash',
       custom: settings.customModel || 'gpt-4o-mini',
     };
-    const prov = settings.aiProvider || 'grok';
+    draftBases = {
+      teamsoclo: settings.teamSocloBaseURL || 'https://gpt.teamsoclo.site/v1',
+      custom: settings.customApiBaseURL || '',
+    };
+    const prov = settings.aiProvider || 'teamsoclo';
     $('selEngine').value = String(settings.engineMode ?? 2);
     $('selProvider').value = prov;
-    $('inpCustomBase').value = settings.customApiBaseURL || '';
     syncProviderSubform(prov);
 
     $('selLang').value = settings.sourceLanguage || 'auto';
@@ -1436,23 +1511,25 @@
   }
 
   function readSettingsForm() {
-    draftKeys[activeModalProvider] = $('inpApiKey').value.trim();
-    draftModels[activeModalProvider] = $('inpModel').value.trim();
+    saveCurrentSubformDraft();
 
     let mode = parseInt($('selEngine').value, 10);
     const activeKey = draftKeys[activeModalProvider] || '';
     if (activeKey.length > 0 && !hasActiveKey(settings) && mode === 2) {
-      mode = 0; // Auto-enable Hybrid AI once user pastes a key!
+      mode = 0;
     }
 
     return {
       engineMode: mode,
       aiProvider: activeModalProvider,
+      teamSocloBaseURL: draftBases.teamsoclo || 'https://gpt.teamsoclo.site/v1',
+      teamSocloApiKey: draftKeys.teamsoclo || '',
+      teamSocloModel: draftModels.teamsoclo || 'grok-4.7',
       grokApiKey: draftKeys.grok || '',
       grokModel: draftModels.grok || 'grok-4.20-non-reasoning',
       geminiApiKey: draftKeys.gemini || '',
       geminiModel: draftModels.gemini || 'gemini-2.5-flash',
-      customApiBaseURL: $('inpCustomBase').value.trim(),
+      customApiBaseURL: draftBases.custom || '',
       customApiKey: draftKeys.custom || '',
       customModel: draftModels.custom || 'gpt-4o-mini',
       sourceLanguage: $('selLang').value,

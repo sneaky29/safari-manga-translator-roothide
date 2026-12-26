@@ -4,19 +4,15 @@
 NS_ASSUME_NONNULL_BEGIN
 
 typedef NS_ENUM(NSInteger, SMTEngineMode) {
-    SMTEngineModeHybridAI = 0,       // Apple Vision OCR + AI (Grok / Gemini / Custom) contextual comic translation
-    SMTEngineModeFullAIVision = 1,   // Full Multimodal AI Vision 2D bbox + OCR + translation (Grok Vision / Gemini Vision)
-    SMTEngineModeFreeGoogle = 2      // Apple Vision OCR + Google Translate (no API key needed)
+    SMTEngineModeHybridAI = 0,       // Apple Vision OCR + AI (TeamSocLo Grok / xAI Grok / Gemini / Custom)
+    SMTEngineModeFullAIVision = 1,   // Full Multimodal AI Vision 2D bbox + OCR + translation
+    SMTEngineModeFreeGoogle = 2      // Apple Vision OCR + Batched Multi-Endpoint Google Translate (no key)
 };
 
 @interface SMTTextBlock : NSObject
-/// Union bounding box in pixel coordinates (top-left origin)
 @property (nonatomic, assign) CGRect unionRect;
-/// Individual tight line rects in pixel coordinates (top-left origin) for surgical inpainting
 @property (nonatomic, strong) NSMutableArray<NSValue *> *lineRects;
-/// Recognized source text lines joined
 @property (nonatomic, copy) NSString *sourceText;
-/// Translated Vietnamese text
 @property (nonatomic, copy) NSString *translatedText;
 @end
 
@@ -25,15 +21,27 @@ typedef NS_ENUM(NSInteger, SMTEngineMode) {
 + (instancetype)temporaryWithDictionary:(NSDictionary *)dict;
 
 @property (nonatomic, assign) SMTEngineMode engineMode;
-/// "grok", "gemini", or "custom"
+/// "teamsoclo", "grok", "gemini", or "custom"
 @property (nonatomic, copy) NSString *aiProvider;
+
+/// TeamSocLo Grok API (https://gpt.teamsoclo.site/v1 — models: grok-4.7, grok-4.6, grok-4.5)
+@property (nonatomic, copy) NSString *teamSocloBaseURL;
+@property (nonatomic, copy) NSString *teamSocloApiKey;
+@property (nonatomic, copy) NSString *teamSocloModel;
+
+/// Official xAI Grok API (https://api.x.ai/v1 — key: xai-...)
 @property (nonatomic, copy) NSString *grokApiKey;
 @property (nonatomic, copy) NSString *grokModel;
+
+/// Google Gemini API (key: AIza...)
 @property (nonatomic, copy) NSString *geminiApiKey;
 @property (nonatomic, copy) NSString *geminiModel;
+
+/// Custom OpenAI-Compatible API
 @property (nonatomic, copy) NSString *customApiBaseURL;
 @property (nonatomic, copy) NSString *customApiKey;
 @property (nonatomic, copy) NSString *customModel;
+
 @property (nonatomic, copy) NSString *sourceLanguage;   // "auto", "ko", "ja", "zh", "en"
 @property (nonatomic, assign) BOOL uppercaseComicText;
 @property (nonatomic, assign) CGFloat fontScale;        // 0.8 - 1.35, default 1.0
@@ -43,6 +51,7 @@ typedef NS_ENUM(NSInteger, SMTEngineMode) {
 - (BOOL)hasActiveAIApiKey;
 - (NSString *)activeApiKey;
 - (NSString *)activeModelName;
+- (NSString *)activeOpenAIBaseURL;
 - (NSDictionary *)toDictionary;
 - (void)updateFromDictionary:(NSDictionary *)dict;
 @end

@@ -48,7 +48,7 @@
         },
         {
           "class": "DepictionMarkdownView",
-          "markdown": "- **Tự động cập nhật Online qua Sileo:** Mỗi khi nâng cấp tính năng mới trên GitHub, mở Sileo sẽ báo bản cập nhật ngay.\n- **Hỗ trợ Grok API (xAI):** Thêm chế độ dịch Grok siêu tốc (`grok-4.20-non-reasoning`, `grok-4.3`, `grok-4.7` Vision) và nút tải danh sách model trực tiếp.\n- **Sửa triệt để xóa chữ & căn giữa ô thoại:** Xóa sạch chữ đè vạch chia khung và tách riêng chữ SFX ngoài bóng thoại."
+          "markdown": "- **Tích hợp sẵn Grok TeamSocLo (`https://gpt.teamsoclo.site/v1`):** Chọn sẵn model `grok-4.7`, `grok-4.6`, `grok-4.5`, tối ưu `reasoning_effort: low` tiết kiệm 80% token và tự nhận diện key `sk-...`.\n- **Sửa triệt để lỗi kết nối Google Translate khi dịch chap dài 100 ảnh:** Gộp toàn bộ bóng thoại của 1 ảnh vào 1 request `POST` duy nhất và tự động chuyển đổi qua 3 máy chủ Google dự phòng + tự thử lại khi gặp giới hạn tốc độ 429."
         }
       ]
     }

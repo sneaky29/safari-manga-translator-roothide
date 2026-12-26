@@ -1,7 +1,8 @@
 #import "SMTTranslatorService.h"
 #import <ImageIO/ImageIO.h>
 
-static NSString * const kSMTGrokBaseURL = @"https://api.x.ai/v1";
+static NSString * const kSMTSafariUserAgent =
+    @"Mozilla/5.0 (iPad; CPU OS 16_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.0 Mobile/15E148 Safari/604.1";
 
 @implementation SMTTranslatorService {
     NSURLSession *_session;
@@ -20,9 +21,9 @@ static NSString * const kSMTGrokBaseURL = @"https://api.x.ai/v1";
     self = [super init];
     if (self) {
         NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
-        cfg.timeoutIntervalForRequest = 40.0;
-        cfg.timeoutIntervalForResource = 75.0;
-        cfg.HTTPMaximumConnectionsPerHost = 8;
+        cfg.timeoutIntervalForRequest = 45.0;
+        cfg.timeoutIntervalForResource = 90.0;
+        cfg.HTTPMaximumConnectionsPerHost = 6;
         _session = [NSURLSession sessionWithConfiguration:cfg];
     }
     return self;
@@ -80,9 +81,7 @@ static NSString * const kSMTGrokBaseURL = @"https://api.x.ai/v1";
     NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
     req.HTTPMethod = @"GET";
     [req setValue:@"image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8" forHTTPHeaderField:@"Accept"];
-    if (userAgent.length > 0) {
-        [req setValue:userAgent forHTTPHeaderField:@"User-Agent"];
-    }
+    [req setValue:(userAgent.length > 0 ? userAgent : kSMTSafariUserAgent) forHTTPHeaderField:@"User-Agent"];
     if (pageURL.length > 0) {
         [req setValue:pageURL forHTTPHeaderField:@"Referer"];
         NSURL *pUrl = [NSURL URLWithString:pageURL];
@@ -123,11 +122,42 @@ static NSString * const kSMTGrokBaseURL = @"https://api.x.ai/v1";
     }] resume];
 }
 
-#pragma mark - JSON Parsing Helpers
+#pragma mark - URL & JSON Helpers
+
+/* Normalizes OpenAI-compatible Base URLs so missing /v1 or doubled /v1/v1 never causes 404 */
++ (NSString *)normalizeOpenAIBaseURL:(NSString *)rawBase {
+    NSString *b = [(rawBase ?: @"") stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (b.length == 0) return @"https://gpt.teamsoclo.site/v1";
+    if (![b hasPrefix:@"http://"] && ![b hasPrefix:@"https://"]) {
+        b = [@"https://" stringByAppendingString:b];
+    }
+    while ([b hasSuffix:@"/"]) {
+        b = [b substringToIndex:b.length - 1];
+    }
+    if ([b hasSuffix:@"/chat/completions"]) {
+        b = [b substringToIndex:b.length - @"/chat/completions".length];
+    } else if ([b hasSuffix:@"/models"]) {
+        b = [b substringToIndex:b.length - @"/models".length];
+    }
+    while ([b hasSuffix:@"/v1/v1"]) {
+        b = [b substringToIndex:b.length - 3];
+    }
+    NSURL *u = [NSURL URLWithString:b];
+    if (u && (u.path.length == 0 || [u.path isEqualToString:@"/"])) {
+        b = [b stringByAppendingString:@"/v1"];
+    }
+    return b;
+}
 
 + (nullable id)extractJSONFromText:(NSString *)rawText {
     if (rawText.length == 0) return nil;
     NSString *trimmed = [rawText stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    // Strip <think>...</think> blocks if any proxy model emits reasoning tags inline
+    NSRange thinkEnd = [trimmed rangeOfString:@"</think>" options:NSCaseInsensitiveSearch];
+    if (thinkEnd.location != NSNotFound) {
+        trimmed = [[trimmed substringFromIndex:thinkEnd.location + thinkEnd.length]
+                   stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    }
     if ([trimmed hasPrefix:@"```"]) {
         NSRange firstNewline = [trimmed rangeOfString:@"\n"];
         if (firstNewline.location != NSNotFound) {
@@ -141,7 +171,6 @@ static NSString * const kSMTGrokBaseURL = @"https://api.x.ai/v1";
     NSData *d = [trimmed dataUsingEncoding:NSUTF8StringEncoding];
     id obj = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
     if ([obj isKindOfClass:[NSDictionary class]]) {
-        // Unwrap {"items": [...]} or {"translations": [...]} if model wrapped array in an object
         NSDictionary *dict = (NSDictionary *)obj;
         for (NSString *k in dict) {
             if ([dict[k] isKindOfClass:[NSArray class]]) {
@@ -214,9 +243,9 @@ static NSString * const kSMTGrokBaseURL = @"https://api.x.ai/v1";
 + (NSString *)vietnameseScanlationSystemPrompt {
     return @"Bạn là biên dịch viên truyện tranh (Manhwa Hàn, Manga Nhật, Manhua Trung, bao gồm cả truyện tình cảm/hành động/18+) chuyên nghiệp sang Tiếng Việt.\n"
            @"QUY TẮC DỊCH:\n"
-           @"1. Dịch sang lời thoại Tiếng Việt tự nhiên, giàu cảm xúc, đúng ngữ cảnh nói chuyện đời thường trong truyện tranh (KHÔNG dịch máy cứng nhắc kiểu 'Hãy cho tôi thấy điều đó, trái tim tôi đập' — ví dụ '그거 보여줘' dịch là 'Cho em/anh xem cái đó đi', chữ SFX '두근' dịch là 'Thình thịch').\n"
+           @"1. Dịch sang lời thoại Tiếng Việt tự nhiên, giàu cảm xúc, đúng ngữ cảnh nói chuyện đời thường trong truyện tranh (KHÔNG dịch máy cứng nhắc — ví dụ '그거 보여줘' dịch là 'Cho em/anh xem cái đó đi', chữ SFX '두근' dịch là 'Thình thịch').\n"
            @"2. Xưng hô tự nhiên, nhất quán giữa các câu trong cùng trang; câu ngắn gọn để đặt vừa bên trong ô thoại.\n"
-           @"3. Nếu mục nào chỉ là ký tự rác OCR vô nghĩa hoặc địa chỉ web/watermark, đặt \"vi\": \"\".\n"
+           @"3. Nếu mục nào chỉ là ký tự rác OCR vô nghĩa hoặc địa chỉ web/watermark/quảng cáo casino, đặt \"vi\": \"\".\n"
            @"4. CHỈ trả về đúng mảng JSON nguyên bản: [{\"id\": 0, \"vi\": \"...\"}] (không giải thích thêm).";
 }
 
@@ -235,45 +264,9 @@ static NSString * const kSMTGrokBaseURL = @"https://api.x.ai/v1";
         return;
     }
 
-    NSString *prov = settings.aiProvider ?: @"grok";
-    if ([prov isEqualToString:@"grok"]) {
-        NSString *model = settings.grokModel.length > 0 ? settings.grokModel : @"grok-4.20-non-reasoning";
-        [self translateBlocksWithOpenAICompatibleBase:kSMTGrokBaseURL
-                                               apiKey:settings.grokApiKey
-                                                model:model
-                                               isGrok:YES
-                                               blocks:blocks
-                                           completion:^(BOOL ok, NSString *err) {
-            if (ok) {
-                completion(YES, nil);
-            } else if (![model isEqualToString:@"latest"]) {
-                // Retry once with xAI's universal 'latest' alias in case specific model ID was retired
-                [self translateBlocksWithOpenAICompatibleBase:kSMTGrokBaseURL
-                                                       apiKey:settings.grokApiKey
-                                                        model:@"latest"
-                                                       isGrok:YES
-                                                       blocks:blocks
-                                                   completion:^(BOOL ok2, NSString *err2) {
-                    if (ok2) {
-                        completion(YES, nil);
-                    } else {
-                        [self translateBlocksWithFreeGoogle:blocks settings:settings completion:completion];
-                    }
-                }];
-            } else {
-                [self translateBlocksWithFreeGoogle:blocks settings:settings completion:completion];
-            }
-        }];
-        return;
-    }
-
-    if ([prov isEqualToString:@"custom"] && settings.customApiBaseURL.length > 0) {
-        [self translateBlocksWithOpenAICompatibleBase:settings.customApiBaseURL
-                                               apiKey:[settings activeApiKey]
-                                                model:[settings activeModelName]
-                                               isGrok:NO
-                                               blocks:blocks
-                                           completion:^(BOOL ok, NSString *err) {
+    NSString *prov = settings.aiProvider ?: @"teamsoclo";
+    if ([prov isEqualToString:@"gemini"]) {
+        [self translateBlocksWithGemini:blocks settings:settings completion:^(BOOL ok, NSString *err) {
             if (ok) {
                 completion(YES, nil);
             } else {
@@ -283,25 +276,90 @@ static NSString * const kSMTGrokBaseURL = @"https://api.x.ai/v1";
         return;
     }
 
-    [self translateBlocksWithGemini:blocks settings:settings completion:^(BOOL ok, NSString *err) {
+    // OpenAI-compatible providers: TeamSocLo (gpt.teamsoclo.site/v1), Official xAI (api.x.ai/v1), or Custom
+    NSString *baseURL = [SMTTranslatorService normalizeOpenAIBaseURL:[settings activeOpenAIBaseURL]];
+    NSString *apiKey = [settings activeApiKey];
+    NSString *model = [settings activeModelName];
+
+    [self translateBlocksWithOpenAIBase:baseURL
+                                 apiKey:apiKey
+                                  model:model
+                         allowReasoning:YES
+                             retryCount:0
+                                 blocks:blocks
+                             completion:^(BOOL ok, NSInteger statusCode, NSString *err) {
         if (ok) {
             completion(YES, nil);
-        } else {
-            [self translateBlocksWithFreeGoogle:blocks settings:settings completion:completion];
+            return;
         }
+
+        // If TeamSocLo / Grok channel for the chosen model wasn't available on this key, auto-discover from /v1/models!
+        BOOL isModelChannelErr = (statusCode == 404 || statusCode == 400 ||
+                                  (err && ([err rangeOfString:@"channel" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                                           [err rangeOfString:@"model" options:NSCaseInsensitiveSearch].location != NSNotFound)));
+        if (isModelChannelErr && statusCode != 401) {
+            [self fetchAvailableModelsFromOpenAIBase:baseURL apiKey:apiKey completion:^(NSArray<NSString *> *models, NSString *mErr) {
+                NSString *fallbackModel = [SMTTranslatorService pickPreferredModelFromList:models excluding:model];
+                if (fallbackModel.length > 0) {
+                    if ([prov isEqualToString:@"teamsoclo"]) settings.teamSocloModel = fallbackModel;
+                    else if ([prov isEqualToString:@"grok"]) settings.grokModel = fallbackModel;
+                    else if ([prov isEqualToString:@"custom"]) settings.customModel = fallbackModel;
+
+                    [self translateBlocksWithOpenAIBase:baseURL
+                                                 apiKey:apiKey
+                                                  model:fallbackModel
+                                         allowReasoning:YES
+                                             retryCount:0
+                                                 blocks:blocks
+                                             completion:^(BOOL ok2, NSInteger sc2, NSString *err2) {
+                        if (ok2) {
+                            completion(YES, nil);
+                        } else {
+                            [self translateBlocksWithFreeGoogle:blocks settings:settings completion:completion];
+                        }
+                    }];
+                } else {
+                    [self translateBlocksWithFreeGoogle:blocks settings:settings completion:completion];
+                }
+            }];
+            return;
+        }
+
+        // If 401 Unauthorized on AI key, surface the exact AI key error instead of confusing user with Google Translate error!
+        if (statusCode == 401) {
+            completion(NO, [NSString stringWithFormat:@"Lỗi API Key (401): %@", err ?: @"Key không hợp lệ hoặc đã hết hạn."]);
+            return;
+        }
+
+        [self translateBlocksWithFreeGoogle:blocks settings:settings completion:completion];
     }];
 }
 
-#pragma mark - Grok (xAI) & OpenAI-Compatible Text Translation
++ (nullable NSString *)pickPreferredModelFromList:(nullable NSArray<NSString *> *)models excluding:(nullable NSString *)excluded {
+    if (models.count == 0) return nil;
+    NSArray<NSString *> *preferred = @[@"grok-4.7", @"grok-4.6", @"grok-4.5", @"grok-4.20-non-reasoning", @"grok-4.3", @"gpt-5.6-sol", @"gpt-astra"];
+    for (NSString *p in preferred) {
+        if (excluded && [p isEqualToString:excluded]) continue;
+        if ([models containsObject:p]) return p;
+    }
+    for (NSString *m in models) {
+        if (excluded && [m isEqualToString:excluded]) continue;
+        return m;
+    }
+    return nil;
+}
 
-- (void)translateBlocksWithOpenAICompatibleBase:(NSString *)baseURL
-                                         apiKey:(NSString *)apiKey
-                                          model:(NSString *)modelName
-                                         isGrok:(BOOL)isGrok
-                                         blocks:(NSArray<SMTTextBlock *> *)blocks
-                                     completion:(void (^)(BOOL success, NSString * _Nullable error))completion {
-    if (apiKey.length == 0 || baseURL.length == 0) {
-        completion(NO, @"Thiếu API Key hoặc Base URL.");
+#pragma mark - TeamSocLo Grok, xAI Grok & OpenAI-Compatible Client (with 429 Backoff & Reasoning Fallback)
+
+- (void)translateBlocksWithOpenAIBase:(NSString *)normalizedBase
+                               apiKey:(NSString *)apiKey
+                                model:(NSString *)modelName
+                       allowReasoning:(BOOL)allowReasoning
+                           retryCount:(NSInteger)retryCount
+                               blocks:(NSArray<SMTTextBlock *> *)blocks
+                           completion:(void (^)(BOOL success, NSInteger httpStatus, NSString * _Nullable error))completion {
+    if (apiKey.length == 0 || normalizedBase.length == 0) {
+        completion(NO, 0, @"Thiếu API Key hoặc Base URL.");
         return;
     }
 
@@ -312,11 +370,9 @@ static NSString * const kSMTGrokBaseURL = @"https://api.x.ai/v1";
     NSString *itemsJSON = [[NSString alloc] initWithData:[NSJSONSerialization dataWithJSONObject:items options:0 error:nil]
                                                 encoding:NSUTF8StringEncoding];
 
-    NSString *base = baseURL;
-    while ([base hasSuffix:@"/"]) base = [base substringToIndex:base.length - 1];
-    NSString *endpoint = [base hasSuffix:@"/chat/completions"] ? base : [base stringByAppendingString:@"/chat/completions"];
+    NSString *endpoint = [normalizedBase stringByAppendingString:@"/chat/completions"];
+    NSString *chosenModel = modelName.length > 0 ? modelName : @"grok-4.7";
 
-    NSString *chosenModel = modelName.length > 0 ? modelName : (isGrok ? @"grok-4.20-non-reasoning" : @"gpt-4o-mini");
     NSMutableDictionary *body = [@{
         @"model": chosenModel,
         @"temperature": @(0.2),
@@ -326,32 +382,68 @@ static NSString * const kSMTGrokBaseURL = @"https://api.x.ai/v1";
         ]
     } mutableCopy];
 
-    // On Grok 4.6 / 4.7 reasoning models, constrain reasoning_effort to "low" for sub-second speed
-    if (isGrok) {
-        NSString *lowModel = chosenModel.lowercaseString;
-        if (([lowModel hasPrefix:@"grok-4.7"] || [lowModel hasPrefix:@"grok-4.6"]) &&
-            ![lowModel containsString:@"non-reasoning"]) {
-            body[@"reasoning_effort"] = @"low";
-        }
+    // TeamSocLo & xAI Grok 4.5/4.6/4.7 default to high reasoning_effort unless "low" is passed!
+    // Setting "low" cuts token cost by ~80% and responds 4x faster.
+    NSString *lowModel = chosenModel.lowercaseString;
+    BOOL wantsLowReasoning = allowReasoning &&
+        ([lowModel hasPrefix:@"grok-4.5"] || [lowModel hasPrefix:@"grok-4.6"] || [lowModel hasPrefix:@"grok-4.7"] ||
+         [lowModel hasPrefix:@"gpt-5"]);
+    if (wantsLowReasoning) {
+        body[@"reasoning_effort"] = @"low";
     }
 
     NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:endpoint]];
     req.HTTPMethod = @"POST";
     [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+    [req setValue:kSMTSafariUserAgent forHTTPHeaderField:@"User-Agent"];
     [req setValue:[NSString stringWithFormat:@"Bearer %@", apiKey] forHTTPHeaderField:@"Authorization"];
     req.HTTPBody = [NSJSONSerialization dataWithJSONObject:body options:0 error:nil];
 
     [[_session dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
-        if (err || !data) {
-            completion(NO, err.localizedDescription ?: @"Lỗi kết nối máy chủ AI.");
+        NSInteger code = [resp isKindOfClass:[NSHTTPURLResponse class]] ? ((NSHTTPURLResponse *)resp).statusCode : 0;
+
+        // Automatic exponential backoff retry on HTTP 429 (per-minute RPM limit) or transient 502/503/504
+        if ((code == 429 || code == 502 || code == 503 || code == 504 || (err && code == 0)) && retryCount < 2) {
+            double delaySec = (retryCount == 0) ? 1.8 : 3.4;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delaySec * NSEC_PER_SEC)),
+                           dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                [self translateBlocksWithOpenAIBase:normalizedBase
+                                             apiKey:apiKey
+                                              model:chosenModel
+                                     allowReasoning:allowReasoning
+                                         retryCount:retryCount + 1
+                                             blocks:blocks
+                                         completion:completion];
+            });
             return;
         }
+
+        if (err || !data) {
+            completion(NO, code, err.localizedDescription ?: @"Lỗi kết nối máy chủ AI.");
+            return;
+        }
+
         id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        NSString *apiErr = [SMTTranslatorService extractAPIErrorMessage:json];
+
+        // If a proxy channel doesn't accept reasoning_effort parameter, retry immediately without it
+        if (code == 400 && wantsLowReasoning && apiErr &&
+            ([apiErr rangeOfString:@"reasoning" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+             [apiErr rangeOfString:@"Unsupported" options:NSCaseInsensitiveSearch].location != NSNotFound)) {
+            [self translateBlocksWithOpenAIBase:normalizedBase
+                                         apiKey:apiKey
+                                          model:chosenModel
+                                 allowReasoning:NO
+                                     retryCount:retryCount
+                                         blocks:blocks
+                                     completion:completion];
+            return;
+        }
+
         NSString *content = [SMTTranslatorService extractOpenAITextFromResponse:json];
         id parsed = [SMTTranslatorService extractJSONFromText:content];
         if (![parsed isKindOfClass:[NSArray class]]) {
-            NSString *apiErr = [SMTTranslatorService extractAPIErrorMessage:json];
-            completion(NO, apiErr ?: @"Phản hồi JSON từ AI không hợp lệ.");
+            completion(NO, code, apiErr ?: [NSString stringWithFormat:@"Phản hồi AI không hợp lệ (HTTP %ld).", (long)code]);
             return;
         }
 
@@ -368,11 +460,11 @@ static NSString * const kSMTGrokBaseURL = @"https://api.x.ai/v1";
                 }
             }
         }
-        completion(appliedAny, appliedAny ? nil : @"Không nhận được bản dịch từ AI.");
+        completion(appliedAny, code, appliedAny ? nil : @"Không nhận được bản dịch từ AI.");
     }] resume];
 }
 
-#pragma mark - Gemini Text Translation
+#pragma mark - Gemini Text Translation (with 429 Backoff)
 
 - (void)translateBlocksWithGemini:(NSArray<SMTTextBlock *> *)blocks
                          settings:(SMTSettingsManager *)settings
@@ -404,6 +496,7 @@ static NSString * const kSMTGrokBaseURL = @"https://api.x.ai/v1";
     NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:urlStr]];
     req.HTTPMethod = @"POST";
     [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+    [req setValue:kSMTSafariUserAgent forHTTPHeaderField:@"User-Agent"];
     req.HTTPBody = [NSJSONSerialization dataWithJSONObject:body options:0 error:nil];
 
     [[_session dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
@@ -437,7 +530,33 @@ static NSString * const kSMTGrokBaseURL = @"https://api.x.ai/v1";
     }] resume];
 }
 
-#pragma mark - Free Google Translate
+#pragma mark - Batched Multi-Endpoint POST Free Google Translate (Zero Rate-Limit Flood!)
+
++ (nullable NSString *)parseGoogleTranslateResponse:(id)json isClients5:(BOOL)isClients5 {
+    if (![json isKindOfClass:[NSArray class]] || [(NSArray *)json count] == 0) return nil;
+    NSArray *arr = (NSArray *)json;
+
+    if (isClients5) {
+        // clients5 returns ["str"] when sl!=auto, or [["str", "ko"]] when sl=auto
+        id first = arr.firstObject;
+        if ([first isKindOfClass:[NSString class]]) return (NSString *)first;
+        if ([first isKindOfClass:[NSArray class]] && [(NSArray *)first count] > 0 && [first[0] isKindOfClass:[NSString class]]) {
+            return (NSString *)first[0];
+        }
+        return nil;
+    }
+
+    // translate_a/single returns [[["seg1", ...], ["seg2", ...]], ...]
+    id sentences = arr.firstObject;
+    if (![sentences isKindOfClass:[NSArray class]]) return nil;
+    NSMutableString *out = [NSMutableString string];
+    for (id seg in (NSArray *)sentences) {
+        if ([seg isKindOfClass:[NSArray class]] && [(NSArray *)seg count] > 0 && [seg[0] isKindOfClass:[NSString class]]) {
+            [out appendString:seg[0]];
+        }
+    }
+    return out.length > 0 ? out : nil;
+}
 
 - (void)translateBlocksWithFreeGoogle:(NSArray<SMTTextBlock *> *)blocks
                              settings:(SMTSettingsManager *)settings
@@ -448,50 +567,92 @@ static NSString * const kSMTGrokBaseURL = @"https://api.x.ai/v1";
     else if ([settings.sourceLanguage isEqualToString:@"zh"]) sl = @"zh-CN";
     else if ([settings.sourceLanguage isEqualToString:@"en"]) sl = @"en";
 
-    dispatch_group_t grp = dispatch_group_create();
-    __block BOOL anySuccess = NO;
-
-    NSMutableCharacterSet *strictSet = [[NSCharacterSet URLQueryAllowedCharacterSet] mutableCopy];
-    [strictSet removeCharactersInString:@"&+=?/#"];
-
+    NSMutableArray<SMTTextBlock *> *nonEmptyBlocks = [NSMutableArray array];
+    NSMutableArray<NSString *> *cleanLines = [NSMutableArray array];
     for (SMTTextBlock *blk in blocks) {
-        NSString *q = [blk.sourceText stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-        if (q.length == 0) continue;
-
-        dispatch_group_enter(grp);
-        NSString *encQ = [q stringByAddingPercentEncodingWithAllowedCharacters:strictSet];
-        NSString *urlStr = [NSString stringWithFormat:@"https://translate.googleapis.com/translate_a/single?client=gtx&sl=%@&tl=vi&dt=t&q=%@", sl, encQ ?: @""];
-        NSURLRequest *req = [NSURLRequest requestWithURL:[NSURL URLWithString:urlStr]];
-
-        [[_session dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
-            if (data.length > 0 && !err) {
-                id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-                if ([json isKindOfClass:[NSArray class]] && [(NSArray *)json count] > 0) {
-                    id sentences = json[0];
-                    if ([sentences isKindOfClass:[NSArray class]]) {
-                        NSMutableString *vi = [NSMutableString string];
-                        for (id seg in (NSArray *)sentences) {
-                            if ([seg isKindOfClass:[NSArray class]] && [(NSArray *)seg count] > 0 && [seg[0] isKindOfClass:[NSString class]]) {
-                                [vi appendString:seg[0]];
-                            }
-                        }
-                        if (vi.length > 0) {
-                            blk.translatedText = [vi stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-                            anySuccess = YES;
-                        }
-                    }
-                }
-            }
-            dispatch_group_leave(grp);
-        }] resume];
+        NSString *s = [[blk.sourceText componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]] componentsJoinedByString:@" "];
+        s = [s stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (s.length > 0) {
+            [nonEmptyBlocks addObject:blk];
+            [cleanLines addObject:s];
+        }
+    }
+    if (nonEmptyBlocks.count == 0) {
+        completion(YES, nil);
+        return;
     }
 
-    dispatch_group_notify(grp, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        completion(anySuccess || blocks.count == 0, anySuccess ? nil : @"Lỗi kết nối Google Translate.");
-    });
+    // Combine all bubbles on this image into ONE single POST request separated by \n!
+    NSString *joinedQuery = [cleanLines componentsJoinedByString:@"\n"];
+    NSMutableCharacterSet *formAllowed = [[NSCharacterSet URLQueryAllowedCharacterSet] mutableCopy];
+    [formAllowed removeCharactersInString:@"&+=?/#"];
+    NSString *encodedQ = [joinedQuery stringByAddingPercentEncodingWithAllowedCharacters:formAllowed] ?: @"";
+    NSData *postBody = [[@"q=" stringByAppendingString:encodedQ] dataUsingEncoding:NSUTF8StringEncoding];
+
+    NSArray<NSDictionary *> *endpoints = @[
+        @{@"url": [NSString stringWithFormat:@"https://translate.googleapis.com/translate_a/single?client=gtx&sl=%@&tl=vi&dt=t", sl], @"c5": @NO},
+        @{@"url": [NSString stringWithFormat:@"https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=%@&tl=vi", sl], @"c5": @YES},
+        @{@"url": [NSString stringWithFormat:@"https://translate.googleapis.com/translate_a/single?client=dict-chrome-ex&sl=%@&tl=vi&dt=t", sl], @"c5": @NO}
+    ];
+
+    [self tryGoogleEndpointAtIndex:0
+                         endpoints:endpoints
+                          postBody:postBody
+                            blocks:nonEmptyBlocks
+                        completion:completion];
 }
 
-#pragma mark - Full Multimodal AI Vision Mode (Grok Vision + Gemini Vision + Custom Vision)
+- (void)tryGoogleEndpointAtIndex:(NSUInteger)idx
+                       endpoints:(NSArray<NSDictionary *> *)endpoints
+                        postBody:(NSData *)postBody
+                          blocks:(NSArray<SMTTextBlock *> *)blocks
+                      completion:(void (^)(BOOL success, NSString * _Nullable error))completion {
+    if (idx >= endpoints.count) {
+        completion(NO, @"Tất cả máy chủ Google Translate đang bận (429). Hãy bật Grok API trong Cài đặt!");
+        return;
+    }
+
+    NSDictionary *ep = endpoints[idx];
+    BOOL isC5 = [ep[@"c5"] boolValue];
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:ep[@"url"]]];
+    req.HTTPMethod = @"POST";
+    [req setValue:@"application/x-www-form-urlencoded; charset=UTF-8" forHTTPHeaderField:@"Content-Type"];
+    [req setValue:kSMTSafariUserAgent forHTTPHeaderField:@"User-Agent"];
+    req.HTTPBody = postBody;
+
+    [[_session dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+        NSInteger code = [resp isKindOfClass:[NSHTTPURLResponse class]] ? ((NSHTTPURLResponse *)resp).statusCode : 0;
+        if (!err && code == 200 && data.length > 0) {
+            id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+            NSString *fullVi = [SMTTranslatorService parseGoogleTranslateResponse:json isClients5:isC5];
+            if (fullVi.length > 0) {
+                NSArray<NSString *> *viLines = [fullVi componentsSeparatedByString:@"\n"];
+                for (NSUInteger i = 0; i < blocks.count; i++) {
+                    if (i < viLines.count) {
+                        blocks[i].translatedText = [viLines[i] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                    } else if (blocks.count == 1) {
+                        blocks[0].translatedText = [fullVi stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                    }
+                }
+                completion(YES, nil);
+                return;
+            }
+        }
+
+        // Fail over seamlessly to next Google Translate endpoint (with brief backoff if shifting after 429)
+        double waitSec = (code == 429) ? 0.6 : 0.05;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(waitSec * NSEC_PER_SEC)),
+                       dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            [self tryGoogleEndpointAtIndex:idx + 1
+                                 endpoints:endpoints
+                                  postBody:postBody
+                                    blocks:blocks
+                                completion:completion];
+        });
+    }] resume];
+}
+
+#pragma mark - Full Multimodal AI Vision Mode (TeamSocLo Grok Vision + xAI Vision + Gemini Vision)
 
 + (NSData *)resizedJPEGDataForImage:(CGImageRef)cgImg maxEdge:(CGFloat)maxEdge quality:(CGFloat)quality {
     size_t w = CGImageGetWidth(cgImg);
@@ -558,11 +719,12 @@ static NSString * const kSMTGrokBaseURL = @"https://api.x.ai/v1";
         @"YÊU CẦU QUAN TRỌNG:\n"
         @"1. `box_2d` là `[ymin, xmin, ymax, xmax]` (tọa độ chuẩn hóa từ 0 đến 1000) bao SÁT phần chữ gốc bên trong bóng thoại, TUYỆT ĐỐI KHÔNG bao gồm đường viền đen của bóng thoại.\n"
         @"2. Gộp các dòng trong cùng 1 bóng thoại thành 1 mục duy nhất. KHÔNG gộp chữ SFX bên ngoài bóng thoại chung với chữ trong bóng thoại.\n"
-        @"3. Bỏ qua logo/watermark trang web.\n"
+        @"3. Bỏ qua logo/watermark/quảng cáo trang web.\n"
         @"Chỉ trả về đúng JSON array: [{\"box_2d\": [ymin, xmin, ymax, xmax], \"vi\": \"Bản dịch tiếng Việt\"}]";
 
-    NSString *prov = settings.aiProvider ?: @"grok";
-    BOOL useOpenAIVision = ([prov isEqualToString:@"grok"] || ([prov isEqualToString:@"custom"] && settings.customApiBaseURL.length > 0));
+    NSString *prov = settings.aiProvider ?: @"teamsoclo";
+    BOOL useOpenAIVision = ![prov isEqualToString:@"gemini"];
+    NSString *normBase = useOpenAIVision ? [SMTTranslatorService normalizeOpenAIBaseURL:[settings activeOpenAIBaseURL]] : @"";
 
     NSMutableArray<SMTTextBlock *> *allBlocks = [NSMutableArray array];
     NSLock *lock = [[NSLock alloc] init];
@@ -582,14 +744,9 @@ static NSString * const kSMTGrokBaseURL = @"https://api.x.ai/v1";
         NSMutableURLRequest *req = nil;
 
         if (useOpenAIVision) {
-            BOOL isGrok = [prov isEqualToString:@"grok"];
-            NSString *base = isGrok ? kSMTGrokBaseURL : settings.customApiBaseURL;
-            while ([base hasSuffix:@"/"]) base = [base substringToIndex:base.length - 1];
-            NSString *endpoint = [base hasSuffix:@"/chat/completions"] ? base : [base stringByAppendingString:@"/chat/completions"];
-
+            NSString *endpoint = [normBase stringByAppendingString:@"/chat/completions"];
             NSString *vModel = [settings activeModelName];
-            // For Grok Vision, grok-4.7 / grok-4.6 / grok-4.5 / latest accept multimodal image input
-            if (isGrok && ([vModel containsString:@"4.20"] || [vModel containsString:@"build"] || [vModel containsString:@"4.3"])) {
+            if ([prov isEqualToString:@"grok"] && ([vModel containsString:@"4.20"] || [vModel containsString:@"4.3"])) {
                 vModel = @"grok-4.7";
             }
 
@@ -601,19 +758,21 @@ static NSString * const kSMTGrokBaseURL = @"https://api.x.ai/v1";
                     @{
                         @"role": @"user",
                         @"content": @[
-                            @{@"type": @"image_url", @"image_url": @{@"url": dataURI, @"detail": @"high"}},
-                            @{@"type": @"text", @"text": prompt}
+                            @{@"type": @"text", @"text": prompt},
+                            @{@"type": @"image_url", @"image_url": @{@"url": dataURI}}
                         ]
                     }
                 ]
             } mutableCopy];
-            if (isGrok && ([vModel.lowercaseString hasPrefix:@"grok-4.7"] || [vModel.lowercaseString hasPrefix:@"grok-4.6"])) {
+            NSString *lowM = vModel.lowercaseString;
+            if ([lowM hasPrefix:@"grok-4.5"] || [lowM hasPrefix:@"grok-4.6"] || [lowM hasPrefix:@"grok-4.7"]) {
                 body[@"reasoning_effort"] = @"low";
             }
 
             req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:endpoint]];
             req.HTTPMethod = @"POST";
             [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+            [req setValue:kSMTSafariUserAgent forHTTPHeaderField:@"User-Agent"];
             [req setValue:[NSString stringWithFormat:@"Bearer %@", [settings activeApiKey]] forHTTPHeaderField:@"Authorization"];
             req.HTTPBody = [NSJSONSerialization dataWithJSONObject:body options:0 error:nil];
         } else {
@@ -636,6 +795,7 @@ static NSString * const kSMTGrokBaseURL = @"https://api.x.ai/v1";
             req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:urlStr]];
             req.HTTPMethod = @"POST";
             [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+            [req setValue:kSMTSafariUserAgent forHTTPHeaderField:@"User-Agent"];
             req.HTTPBody = [NSJSONSerialization dataWithJSONObject:body options:0 error:nil];
         }
 
@@ -714,7 +874,7 @@ static NSString * const kSMTGrokBaseURL = @"https://api.x.ai/v1";
     });
 }
 
-#pragma mark - API Key Verification & Live Model Listing
+#pragma mark - API Key Verification & Live Model Discovery
 
 - (void)verifyApiKeyWithSettings:(SMTSettingsManager *)settings
                       completion:(void (^)(BOOL valid, NSString *message))completion {
@@ -726,48 +886,104 @@ static NSString * const kSMTGrokBaseURL = @"https://api.x.ai/v1";
 
     SMTTextBlock *probe = [[SMTTextBlock alloc] init];
     probe.sourceText = @"그거 보여줘";
-    NSString *prov = settings.aiProvider ?: @"grok";
+    NSString *prov = settings.aiProvider ?: @"teamsoclo";
 
-    if ([prov isEqualToString:@"grok"]) {
-        NSString *model = [settings activeModelName];
-        [self translateBlocksWithOpenAICompatibleBase:kSMTGrokBaseURL
-                                               apiKey:key
-                                                model:model
-                                               isGrok:YES
-                                               blocks:@[probe]
-                                           completion:^(BOOL ok, NSString *err) {
+    if ([prov isEqualToString:@"gemini"]) {
+        [self translateBlocksWithGemini:@[probe] settings:settings completion:^(BOOL ok, NSString *err) {
             if (ok && probe.translatedText.length > 0) {
-                completion(YES, [NSString stringWithFormat:@"Grok API hoạt động mượt! (%@ → \"%@\")", model, probe.translatedText]);
+                completion(YES, [NSString stringWithFormat:@"Gemini API OK! (%@ → \"%@\")", settings.geminiModel, probe.translatedText]);
             } else {
-                completion(NO, err ?: @"Không kết nối được Grok API (kiểm tra Key hoặc tên Model).");
+                completion(NO, err ?: @"Gemini API Key không hợp lệ.");
             }
         }];
         return;
     }
 
-    if ([prov isEqualToString:@"custom"]) {
-        [self translateBlocksWithOpenAICompatibleBase:settings.customApiBaseURL
-                                               apiKey:key
-                                                model:[settings activeModelName]
-                                               isGrok:NO
-                                               blocks:@[probe]
-                                           completion:^(BOOL ok, NSString *err) {
-            if (ok && probe.translatedText.length > 0) {
-                completion(YES, [NSString stringWithFormat:@"Custom API OK! (\"%@\")", probe.translatedText]);
-            } else {
-                completion(NO, err ?: @"Không kết nối được Custom API.");
-            }
-        }];
-        return;
-    }
+    NSString *baseURL = [SMTTranslatorService normalizeOpenAIBaseURL:[settings activeOpenAIBaseURL]];
+    NSString *model = [settings activeModelName];
 
-    [self translateBlocksWithGemini:@[probe] settings:settings completion:^(BOOL ok, NSString *err) {
+    [self translateBlocksWithOpenAIBase:baseURL
+                                 apiKey:key
+                                  model:model
+                         allowReasoning:YES
+                             retryCount:0
+                                 blocks:@[probe]
+                             completion:^(BOOL ok, NSInteger code, NSString *err) {
         if (ok && probe.translatedText.length > 0) {
-            completion(YES, [NSString stringWithFormat:@"Gemini API OK! (%@ → \"%@\")", settings.geminiModel, probe.translatedText]);
-        } else {
-            completion(NO, err ?: @"API Key không hợp lệ hoặc Model không tồn tại.");
+            completion(YES, [NSString stringWithFormat:@"Kết nối thành công! (%@ → \"%@\")", model, probe.translatedText]);
+            return;
         }
+
+        // If 401 on TeamSocLo and key doesn't start with sk-, remind user to redeem CDK -> sk-...
+        if (code == 401 && [prov isEqualToString:@"teamsoclo"] && ![key hasPrefix:@"sk-"]) {
+            completion(NO, @"Key bị từ chối (401). Lưu ý: Key TeamSocLo phải bắt đầu bằng 'sk-...' — nếu bạn đang cầm mã CDK vừa mua thì hãy đổi CDK sang key sk-... tại https://redeem.teamsoclo.site/ trước nhé!");
+            return;
+        }
+
+        // If model channel mismatch (e.g. key only supports grok-4.6 or grok-4.5), auto-discover from /v1/models!
+        if (code != 401) {
+            [self fetchAvailableModelsFromOpenAIBase:baseURL apiKey:key completion:^(NSArray<NSString *> *models, NSString *mErr) {
+                NSString *alt = [SMTTranslatorService pickPreferredModelFromList:models excluding:model];
+                if (alt.length > 0) {
+                    [self translateBlocksWithOpenAIBase:baseURL
+                                                 apiKey:key
+                                                  model:alt
+                                         allowReasoning:YES
+                                             retryCount:0
+                                                 blocks:@[probe]
+                                             completion:^(BOOL ok2, NSInteger code2, NSString *err2) {
+                        if (ok2 && probe.translatedText.length > 0) {
+                            completion(YES, [NSString stringWithFormat:@"Thành công với model %@! (Hãy chọn model '%@' rồi bấm Lưu → \"%@\")", alt, alt, probe.translatedText]);
+                        } else {
+                            completion(NO, err2 ?: err ?: @"Không gọi được model trên key này.");
+                        }
+                    }];
+                } else {
+                    completion(NO, err ?: mErr ?: @"Không kết nối được máy chủ API.");
+                }
+            }];
+            return;
+        }
+
+        completion(NO, err ?: @"API Key không hợp lệ hoặc đã hết hạn (401).");
     }];
+}
+
+- (void)fetchAvailableModelsFromOpenAIBase:(NSString *)normBase
+                                    apiKey:(NSString *)key
+                                completion:(void (^)(NSArray<NSString *> * _Nullable models, NSString * _Nullable error))completion {
+    NSURL *url = [NSURL URLWithString:[normBase stringByAppendingString:@"/models"]];
+    if (!url) {
+        completion(nil, @"Base URL không hợp lệ.");
+        return;
+    }
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
+    req.HTTPMethod = @"GET";
+    [req setValue:kSMTSafariUserAgent forHTTPHeaderField:@"User-Agent"];
+    [req setValue:[NSString stringWithFormat:@"Bearer %@", key] forHTTPHeaderField:@"Authorization"];
+
+    [[_session dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+        if (err || !data) {
+            completion(nil, err.localizedDescription ?: @"Lỗi tải danh sách Model.");
+            return;
+        }
+        id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        NSArray *arr = [json isKindOfClass:[NSDictionary class]] ? ((NSDictionary *)json)[@"data"] : nil;
+        if (![arr isKindOfClass:[NSArray class]]) {
+            completion(nil, [SMTTranslatorService extractAPIErrorMessage:json] ?: @"Không lấy được danh sách Model.");
+            return;
+        }
+        NSMutableArray<NSString *> *ids = [NSMutableArray array];
+        for (NSDictionary *item in arr) {
+            if ([item isKindOfClass:[NSDictionary class]] && [item[@"id"] isKindOfClass:[NSString class]]) {
+                NSString *mid = item[@"id"];
+                if (![mid containsString:@"image"] && ![mid containsString:@"video"] && ![mid containsString:@"embed"]) {
+                    [ids addObject:mid];
+                }
+            }
+        }
+        completion(ids, nil);
+    }] resume];
 }
 
 - (void)fetchAvailableModelsWithSettings:(SMTSettingsManager *)settings
@@ -778,7 +994,7 @@ static NSString * const kSMTGrokBaseURL = @"https://api.x.ai/v1";
         return;
     }
 
-    NSString *prov = settings.aiProvider ?: @"grok";
+    NSString *prov = settings.aiProvider ?: @"teamsoclo";
     if ([prov isEqualToString:@"gemini"]) {
         NSString *enc = [key stringByAddingPercentEncodingWithAllowedCharacters:[NSCharacterSet URLQueryAllowedCharacterSet]];
         NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:@"https://generativelanguage.googleapis.com/v1beta/models?key=%@", enc]];
@@ -805,39 +1021,8 @@ static NSString * const kSMTGrokBaseURL = @"https://api.x.ai/v1";
         return;
     }
 
-    NSString *base = [prov isEqualToString:@"grok"] ? kSMTGrokBaseURL : settings.customApiBaseURL;
-    while ([base hasSuffix:@"/"]) base = [base substringToIndex:base.length - 1];
-    if (base.length == 0) {
-        completion(nil, @"Chưa nhập Base URL.");
-        return;
-    }
-    NSURL *url = [NSURL URLWithString:[base stringByAppendingString:@"/models"]];
-    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
-    req.HTTPMethod = @"GET";
-    [req setValue:[NSString stringWithFormat:@"Bearer %@", key] forHTTPHeaderField:@"Authorization"];
-
-    [[_session dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
-        if (err || !data) {
-            completion(nil, err.localizedDescription ?: @"Lỗi tải danh sách Model.");
-            return;
-        }
-        id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-        NSArray *arr = [json isKindOfClass:[NSDictionary class]] ? ((NSDictionary *)json)[@"data"] : nil;
-        if (![arr isKindOfClass:[NSArray class]]) {
-            completion(nil, [SMTTranslatorService extractAPIErrorMessage:json] ?: @"Không lấy được danh sách Model.");
-            return;
-        }
-        NSMutableArray<NSString *> *ids = [NSMutableArray array];
-        for (NSDictionary *item in arr) {
-            if ([item isKindOfClass:[NSDictionary class]] && [item[@"id"] isKindOfClass:[NSString class]]) {
-                NSString *mid = item[@"id"];
-                if (![mid containsString:@"image"] && ![mid containsString:@"video"] && ![mid containsString:@"embed"]) {
-                    [ids addObject:mid];
-                }
-            }
-        }
-        completion(ids, nil);
-    }] resume];
+    NSString *normBase = [SMTTranslatorService normalizeOpenAIBaseURL:[settings activeOpenAIBaseURL]];
+    [self fetchAvailableModelsFromOpenAIBase:normBase apiKey:key completion:completion];
 }
 
 @end
