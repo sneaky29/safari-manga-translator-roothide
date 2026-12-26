@@ -33,6 +33,15 @@ typedef struct {
 @implementation SMTOCRLine
 @end
 
+@interface SMTImageProcessor ()
+- (void)processSequentialVisionItems:(NSArray *)items
+                             atIndex:(NSUInteger)idx
+                        sharedParams:(NSDictionary *)sharedParams
+                             cookies:(nullable NSArray<NSHTTPCookie *> *)cookies
+                          accResults:(NSMutableArray *)accResults
+                          completion:(void (^)(void))completion;
+@end
+
 @implementation SMTImageProcessor {
     NSString *_comicFontName;
     dispatch_queue_t _workQueue;
@@ -1029,6 +1038,274 @@ static void smt_sort3_int(int *a) {
                 });
             }];
         });
+    }];
+}
+
+#pragma mark - Turbo Multi-Page Batch Pipeline (Parallel OCR + 1 Unified AI Request + Parallel Render)
+
+- (void)processMangaImageBatchWithParams:(NSDictionary *)params
+                                 cookies:(nullable NSArray<NSHTTPCookie *> *)cookies
+                              completion:(void (^)(NSDictionary *result))completion {
+    NSArray *items = [params[@"items"] isKindOfClass:[NSArray class]] ? params[@"items"] : @[];
+    if (items.count == 0) {
+        completion(@{@"ok": @YES, @"results": @[]});
+        return;
+    }
+
+    NSString *pageURL = [params[@"pageUrl"] isKindOfClass:[NSString class]] ? params[@"pageUrl"] : nil;
+    NSString *userAgent = [params[@"userAgent"] isKindOfClass:[NSString class]] ? params[@"userAgent"] : nil;
+    NSString *rawComicId = [params[@"comicId"] isKindOfClass:[NSString class]] ? params[@"comicId"] : nil;
+    NSString *comicTitle = [params[@"comicTitle"] isKindOfClass:[NSString class]] ? params[@"comicTitle"] : nil;
+    NSString *rawChapterId = [params[@"chapterId"] isKindOfClass:[NSString class]] ? params[@"chapterId"] : nil;
+    BOOL skipCache = [params[@"forceRefresh"] boolValue];
+
+    SMTSettingsManager *settings = [[SMTSettingsManager shared] snapshotCopy];
+
+    // If Full Multimodal AI Vision is selected, process items sequentially via single-image Vision pipeline
+    if (settings.engineMode == SMTEngineModeFullAIVision && [settings hasActiveAIApiKey]) {
+        NSMutableArray *seqResults = [NSMutableArray arrayWithCapacity:items.count];
+        [self processSequentialVisionItems:items
+                                   atIndex:0
+                              sharedParams:params
+                                   cookies:cookies
+                               accResults:seqResults
+                                completion:^{
+            completion(@{@"ok": @YES, @"results": seqResults});
+        }];
+        return;
+    }
+
+    NSString *normComicId = [SMTContextStore normalizeComicId:rawComicId fallbackPageURL:pageURL];
+    NSString *normChapterId = [SMTContextStore normalizeChapterId:rawChapterId fallbackPageURL:pageURL];
+    SMTStoryContext *initialStory = [[SMTContextStore shared] storyContextForComicId:normComicId
+                                                                          comicTitle:comicTitle
+                                                                             pageURL:pageURL];
+    NSString *ctxFp = [initialStory contextFingerprint];
+
+    NSUInteger count = items.count;
+    NSMutableArray *finalResults = [NSMutableArray arrayWithCapacity:count];
+    NSMutableArray<NSString *> *canonPageIds = [NSMutableArray arrayWithCapacity:count];
+    NSMutableArray<NSNumber *> *pageIndices = [NSMutableArray arrayWithCapacity:count];
+    NSMutableArray<NSString *> *cacheKeys = [NSMutableArray arrayWithCapacity:count];
+    NSMutableArray *downloadedImages = [NSMutableArray arrayWithCapacity:count];
+    NSMutableArray *detectedBlocksPerItem = [NSMutableArray arrayWithCapacity:count];
+
+    for (NSUInteger i = 0; i < count; i++) {
+        [finalResults addObject:[NSNull null]];
+        [downloadedImages addObject:[NSNull null]];
+        [detectedBlocksPerItem addObject:[NSNull null]];
+
+        NSDictionary *it = [items[i] isKindOfClass:[NSDictionary class]] ? items[i] : @{};
+        NSInteger pIdx = [it[@"pageIndex"] respondsToSelector:@selector(integerValue)] ? [it[@"pageIndex"] integerValue] : (NSInteger)i;
+        NSString *expPid = [it[@"pageId"] isKindOfClass:[NSString class]] ? it[@"pageId"] : nil;
+        NSString *cPid = [SMTContextStore canonicalPageIdForChapterId:normChapterId pageIndex:pIdx explicitPageId:expPid];
+        [canonPageIds addObject:cPid];
+        [pageIndices addObject:@(pIdx)];
+
+        NSString *imgURL = [it[@"imageUrl"] isKindOfClass:[NSString class]] ? it[@"imageUrl"] : nil;
+        NSString *b64 = [it[@"imageBase64"] isKindOfClass:[NSString class]] ? it[@"imageBase64"] : nil;
+        NSString *imgID = imgURL.length > 0 ? imgURL : (b64.length > 0 ? [@"b64_" stringByAppendingString:[SMTImageCache sha256:b64]] : cPid);
+        NSString *cKey = [SMTImageCache cacheKeyForImageID:imgID
+                                                   comicId:normComicId
+                                                 chapterId:normChapterId
+                                        contextFingerprint:ctxFp
+                                                  settings:settings];
+        [cacheKeys addObject:cKey];
+
+        if (!skipCache) {
+            NSString *cached = [[SMTImageCache shared] cachedDataURLForKey:cKey];
+            if (cached.length > 0) {
+                finalResults[i] = @{
+                    @"ok": @YES,
+                    @"cached": @YES,
+                    @"pageId": cPid,
+                    @"comicId": normComicId,
+                    @"chapterId": normChapterId,
+                    @"pageIndex": @(pIdx),
+                    @"dataUrl": cached,
+                    @"blocksCount": @(1)
+                };
+            }
+        }
+    }
+
+    // Stage 1: Parallel image download + Parallel A12Z Neural Engine Vision OCR
+    dispatch_group_t ocrGroup = dispatch_group_create();
+    NSLock *stageLock = [[NSLock alloc] init];
+
+    for (NSUInteger i = 0; i < count; i++) {
+        if (finalResults[i] != [NSNull null]) continue;
+
+        NSDictionary *it = [items[i] isKindOfClass:[NSDictionary class]] ? items[i] : @{};
+        NSString *imgURL = [it[@"imageUrl"] isKindOfClass:[NSString class]] ? it[@"imageUrl"] : nil;
+        NSString *b64 = [it[@"imageBase64"] isKindOfClass:[NSString class]] ? it[@"imageBase64"] : nil;
+        NSString *cPid = canonPageIds[i];
+        NSNumber *pIdxNum = pageIndices[i];
+
+        dispatch_group_enter(ocrGroup);
+        [[SMTTranslatorService shared] fetchImageWithURL:imgURL
+                                              base64Data:b64
+                                                 pageURL:pageURL
+                                               userAgent:userAgent
+                                                 cookies:cookies
+                                              completion:^(UIImage * _Nullable image, NSString * _Nullable error) {
+            if (!image) {
+                [stageLock lock];
+                finalResults[i] = @{
+                    @"ok": @NO,
+                    @"pageId": cPid,
+                    @"comicId": normComicId,
+                    @"chapterId": normChapterId,
+                    @"pageIndex": pIdxNum,
+                    @"error": error ?: @"Không tải được ảnh."
+                };
+                [stageLock unlock];
+                dispatch_group_leave(ocrGroup);
+                return;
+            }
+
+            dispatch_async(self->_workQueue, ^{
+                NSArray<SMTTextBlock *> *ocrBlocks = [self detectTextBlocksInImage:image settings:settings];
+                [stageLock lock];
+                if (ocrBlocks.count == 0) {
+                    finalResults[i] = @{
+                        @"ok": @YES,
+                        @"noText": @YES,
+                        @"pageId": cPid,
+                        @"comicId": normComicId,
+                        @"chapterId": normChapterId,
+                        @"pageIndex": pIdxNum,
+                        @"blocksCount": @(0)
+                    };
+                } else {
+                    downloadedImages[i] = image;
+                    detectedBlocksPerItem[i] = ocrBlocks;
+                }
+                [stageLock unlock];
+                dispatch_group_leave(ocrGroup);
+            });
+        }];
+    }
+
+    // Stage 2: One Single Batched AI Request for all text-bearing pages in this chunk
+    dispatch_group_notify(ocrGroup, self->_workQueue, ^{
+        NSMutableArray<SMTBatchPageUnit *> *unitsToTranslate = [NSMutableArray array];
+        NSMutableArray<NSNumber *> *unitItemIndices = [NSMutableArray array];
+
+        for (NSUInteger i = 0; i < count; i++) {
+            if ([detectedBlocksPerItem[i] isKindOfClass:[NSArray class]]) {
+                SMTPageTranslationContext *pCtx = [[SMTContextStore shared] preparePageContextForComicId:normComicId
+                                                                                              comicTitle:comicTitle
+                                                                                               chapterId:normChapterId
+                                                                                               pageIndex:[pageIndices[i] integerValue]
+                                                                                          explicitPageId:canonPageIds[i]
+                                                                                                 pageURL:pageURL
+                                                                                                settings:settings];
+                SMTBatchPageUnit *unit = [[SMTBatchPageUnit alloc] init];
+                unit.pageContext = pCtx;
+                unit.blocks = detectedBlocksPerItem[i];
+                [unitsToTranslate addObject:unit];
+                [unitItemIndices addObject:@(i)];
+            }
+        }
+
+        if (unitsToTranslate.count == 0) {
+            completion(@{@"ok": @YES, @"results": finalResults});
+            return;
+        }
+
+        [[SMTTranslatorService shared] translateBatchPageUnits:unitsToTranslate
+                                                      settings:settings
+                                                    completion:^(BOOL success, NSString * _Nullable tErr) {
+            if (!success) {
+                for (NSNumber *idxNum in unitItemIndices) {
+                    NSUInteger idx = [idxNum unsignedIntegerValue];
+                    finalResults[idx] = @{
+                        @"ok": @NO,
+                        @"pageId": canonPageIds[idx],
+                        @"comicId": normComicId,
+                        @"chapterId": normChapterId,
+                        @"pageIndex": pageIndices[idx],
+                        @"error": tErr ?: @"Dịch lô trang thất bại."
+                    };
+                }
+                completion(@{@"ok": @NO, @"error": tErr ?: @"Dịch lô trang thất bại.", @"results": finalResults});
+                return;
+            }
+
+            // Stage 3: Parallel C Harmonic Inpainting + Vietnamese Typesetting across A12Z cores
+            dispatch_group_t renderGroup = dispatch_group_create();
+            for (NSUInteger uIdx = 0; uIdx < unitsToTranslate.count; uIdx++) {
+                NSUInteger itemIdx = [unitItemIndices[uIdx] unsignedIntegerValue];
+                SMTBatchPageUnit *unit = unitsToTranslate[uIdx];
+                UIImage *img = downloadedImages[itemIdx];
+                NSString *cPid = canonPageIds[itemIdx];
+                NSNumber *pIdxNum = pageIndices[itemIdx];
+                NSString *cKey = cacheKeys[itemIdx];
+
+                dispatch_group_enter(renderGroup);
+                dispatch_async(self->_workQueue, ^{
+                    NSString *rendered = [self renderTranslatedBlocks:unit.blocks ontoImage:img settings:settings];
+                    NSDictionary *resEntry = nil;
+                    if (rendered.length > 0) {
+                        [[SMTImageCache shared] storeDataURL:rendered forKey:cKey];
+                        resEntry = @{
+                            @"ok": @YES,
+                            @"pageId": cPid,
+                            @"comicId": normComicId,
+                            @"chapterId": normChapterId,
+                            @"pageIndex": pIdxNum,
+                            @"dataUrl": rendered,
+                            @"blocksCount": @(unit.blocks.count)
+                        };
+                    } else {
+                        resEntry = @{
+                            @"ok": @YES,
+                            @"noText": @YES,
+                            @"pageId": cPid,
+                            @"comicId": normComicId,
+                            @"chapterId": normChapterId,
+                            @"pageIndex": pIdxNum,
+                            @"blocksCount": @(0)
+                        };
+                    }
+                    [stageLock lock];
+                    finalResults[itemIdx] = resEntry;
+                    [stageLock unlock];
+                    dispatch_group_leave(renderGroup);
+                });
+            }
+
+            dispatch_group_notify(renderGroup, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                completion(@{@"ok": @YES, @"results": finalResults});
+            });
+        }];
+    });
+}
+
+- (void)processSequentialVisionItems:(NSArray *)items
+                             atIndex:(NSUInteger)idx
+                        sharedParams:(NSDictionary *)sharedParams
+                             cookies:(nullable NSArray<NSHTTPCookie *> *)cookies
+                          accResults:(NSMutableArray *)accResults
+                          completion:(void (^)(void))completion {
+    if (idx >= items.count) {
+        completion();
+        return;
+    }
+    NSDictionary *it = [items[idx] isKindOfClass:[NSDictionary class]] ? items[idx] : @{};
+    NSMutableDictionary *merged = [sharedParams mutableCopy];
+    [merged removeObjectForKey:@"items"];
+    [merged addEntriesFromDictionary:it];
+
+    [self processMangaImageWithParams:merged cookies:cookies completion:^(NSDictionary *result) {
+        [accResults addObject:(result ?: @{@"ok": @NO})];
+        [self processSequentialVisionItems:items
+                                   atIndex:idx + 1
+                              sharedParams:sharedParams
+                                   cookies:cookies
+                                accResults:accResults
+                                completion:completion];
     }];
 }
 

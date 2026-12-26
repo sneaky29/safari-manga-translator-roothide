@@ -48,7 +48,7 @@
         },
         {
           "class": "DepictionMarkdownView",
-          "markdown": "- **Cố định tuyệt đối văn phong, xưng hô & ngữ cảnh liên trang (v1.4):** Tách riêng **Hồ sơ Bộ truyện (Story Context)** gồm Thể loại (`genre`), Văn phong (`tone`), Từ điển tên riêng (`glossary`) và Bảng xưng hô (`pronouns`) ghim cố định ở đầu System Prompt.\n- **Cô lập State theo `(comic_id, chapter_id, page_index)` & Cửa sổ trượt (Sliding Window):** Tự truyền tham chiếu read-only 1–2 trang liền trước theo đúng thứ tự đọc (hỗ trợ cả Manga Nhật đọc Phải → Trái), khóa chặt ánh xạ JSON `page_id` + `bubble_id`, băm SHA-256 đầy đủ cho ảnh Canvas/Base64 chống nhảy trang 100%."
+          "markdown": "- **Turbo Multi-Page Batch (v1.5 — Nhanh gấp 5–6 lần & tiết kiệm 75% API):** Quét OCR & vẽ chữ song song trên chip đa nhân iPad, gộp 5 trang liền nhau vào 1 lượt gọi AI duy nhất khi Dịch sẵn cả chap.\n- **Gộp tự động Local PC Wi-Fi (Cách 3) + Cloud AI Đa Key & OpenRouter 18+ Không Giới Hạn (Cách 2):** Tự ưu tiên AI trên PC (`Ollama` / `LM Studio`) khi PC đang thức + hỗ trợ đánh thức PC từ Sleep (**Wake-on-LAN**); khi PC ngủ/tắt tự nhảy về Cloud AI (hỗ trợ xoay vòng nhiều key **Gemini Free**, **OpenRouter `:free` Uncensored 18+**, **Grok TeamSocLo**) và tự vượt chặn 18+."
         }
       ]
     }

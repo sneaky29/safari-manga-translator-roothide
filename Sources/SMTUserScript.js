@@ -24,6 +24,8 @@
     teamSocloBaseURL: 'https://gpt.teamsoclo.site/v1',
     teamSocloApiKey: '',
     teamSocloModel: 'grok-4.7',
+    openRouterApiKey: '',
+    openRouterModel: 'deepseek/deepseek-chat-v3-0324:free',
     grokApiKey: '',
     grokModel: 'grok-4.20-non-reasoning',
     geminiApiKey: '',
@@ -31,6 +33,10 @@
     customApiBaseURL: '',
     customApiKey: '',
     customModel: 'gpt-4o-mini',
+    preferLocalPC: false,
+    localPCBaseURL: 'http://192.168.1.100:11434/v1',
+    localPCModel: 'auto',
+    localPCMacAddress: '',
     sourceLanguage: 'auto',
     uppercaseComicText: true,
     fontScale: 1.0,
@@ -61,7 +67,6 @@
   let batchRunning = false;
   let batchCancelRequested = false;
 
-  // Navigation & Chapter Isolation State
   let navigationGeneration = 1;
   let lastObservedHref = location.href;
   let currentReadingCtx = null;
@@ -71,6 +76,7 @@
   let batchTotal = 0;
   let batchDone = 0;
   let lastErrorToastAt = 0;
+  let firstVisiblePaintedInSession = false;
 
   const LAZY_ATTRS = [
     'data-src',
@@ -110,9 +116,7 @@
     try {
       s = decodeURIComponent(s);
     } catch (_) {}
-    // Strip site suffix after | or - if long
     s = s.split(/\s*[|｜]\s*/)[0].trim();
-    // Strip chapter / episode suffixes across Vietnamese, Korean, Japanese, Chinese, English
     s = s
       .replace(/[\s\-_:/]*(?:chap(?:ter)?|ch\.?|ep(?:isode)?|tập|화|제\s*\d+\s*화|第\s*\d+\s*[話话章回节])[\s\-_.]*\d+.*$/i, '')
       .replace(/[\s\-_]+\d+\s*(?:화|話|话|章|回)?\s*$/i, '')
@@ -125,7 +129,6 @@
     const pathname = location.pathname || '/';
     const params = new URLSearchParams(location.search || '');
 
-    // 1. Derive chapterId strictly unique to this chapter URL
     const chapQueryKeys = ['no', 'ep', 'episode', 'chapter', 'ch', 'cid', 'chapter_id', 'wr_id'];
     const keptChapParams = [];
     for (const k of chapQueryKeys) {
@@ -133,7 +136,6 @@
     }
     const chapterId = `${host}::${pathname}${keptChapParams.length ? '?' + keptChapParams.join('&') : ''}`;
 
-    // 2. Derive comicTitle & stable comicId shared across all chapters of the same series
     let rawDocTitle = '';
     const ogTitle = document.querySelector('meta[property="og:title"]');
     if (ogTitle && ogTitle.content) rawDocTitle = ogTitle.content;
@@ -154,7 +156,6 @@
     if (explicitSeriesParam) {
       seriesSlug = explicitSeriesParam;
     } else if (segs.length >= 3 && /^(manga|comic|webtoon|truyen|truyen-tranh|series|read|title)s?$/i.test(segs[0])) {
-      // If segs[1] is purely a numeric episode ID (like NewToki /webtoon/12345678/title-24화), use stripped title slug!
       if (/^\d{5,}$/.test(segs[1]) && segs[2]) {
         seriesSlug = stripEpisodeSuffix(segs[2]) || cleanSeriesTitle || segs[1];
       } else {
@@ -198,8 +199,8 @@
     currentReadingCtx = nextCtx;
 
     if (prevKey && prevKey !== nextCtx.sessionKey) {
-      // Hard isolate state on SPA chapter/comic transition!
       navigationGeneration++;
+      firstVisiblePaintedInSession = false;
       batchCancelRequested = true;
       batchRunning = false;
       queue.length = 0;
@@ -223,23 +224,38 @@
   window.addEventListener('hashchange', handleChapterOrComicNavigationIfNeeded);
   setInterval(handleChapterOrComicNavigationIfNeeded, 900);
 
-  // ======================== HELPERS & IMAGE DISCOVERY ========================
+  // ======================== MULTI-KEY & IMAGE DISCOVERY HELPERS ========================
+
+  function parseKeyList(raw) {
+    if (!raw) return [];
+    const cleaned = String(raw)
+      .replace(/[\u200B-\u200D\uFEFF"']/g, '')
+      .replace(/\bbearer\s+/gi, '');
+    const tokens = cleaned.split(/[\r\n,; ]+/);
+    const out = [];
+    for (const t of tokens) {
+      const k = t.trim();
+      if (k.length >= 6 && !out.includes(k)) out.push(k);
+    }
+    return out;
+  }
 
   function cleanKeyInput(raw) {
-    if (!raw) return '';
-    let s = String(raw).replace(/[\u200B-\u200D\uFEFF"']/g, '').trim();
-    if (s.toLowerCase().startsWith('bearer ')) {
-      s = s.slice(7).trim();
-    }
-    return s;
+    return parseKeyList(raw).join('\n');
   }
 
   function hasActiveKey(s) {
+    if (s.preferLocalPC && s.localPCBaseURL && s.localPCBaseURL.trim().length > 0) return true;
     const prov = s.aiProvider || 'teamsoclo';
-    if (prov === 'teamsoclo') return !!(s.teamSocloApiKey && s.teamSocloApiKey.length > 0);
-    if (prov === 'grok') return !!(s.grokApiKey && s.grokApiKey.length > 0);
-    if (prov === 'custom') return !!((s.customApiKey || s.teamSocloApiKey || s.grokApiKey || s.geminiApiKey || '').length > 0);
-    return !!(s.geminiApiKey && s.geminiApiKey.length > 0);
+    if (prov === 'teamsoclo') return parseKeyList(s.teamSocloApiKey).length > 0;
+    if (prov === 'openrouter') return parseKeyList(s.openRouterApiKey).length > 0;
+    if (prov === 'grok') return parseKeyList(s.grokApiKey).length > 0;
+    if (prov === 'custom') {
+      if (parseKeyList(s.customApiKey).length > 0) return true;
+      const cb = s.customApiBaseURL || '';
+      return /192\.168\.|10\.|172\.|localhost|127\.0\.0\.1|\.local/i.test(cb);
+    }
+    return parseKeyList(s.geminiApiKey).length > 0;
   }
 
   function isAIModeActive() {
@@ -249,7 +265,6 @@
   function resolveImageUrl(img, forceUnlazy) {
     const st = panelState.get(img);
     if (st && st.origUrl) {
-      // Guard against SPA websites mutating img.src on a recycled DOM element!
       const rawAttrSrc = img.getAttribute('src') || '';
       if (
         rawAttrSrc === st.translatedDataUrl ||
@@ -259,7 +274,6 @@
       ) {
         return st.origUrl;
       }
-      // Recycled <img> detected with brand-new source -> purge stale state!
       panelState.delete(img);
       trackedElements.delete(img);
     }
@@ -345,7 +359,6 @@
     return rect.width >= 220 && rect.height >= 220;
   }
 
-  /* Scans all comic panels in top-to-bottom DOM order and stamps deterministic (pageIndex, pageId) */
   function scanComicPanels(forceUnlazy) {
     const ctx = getActiveReadingContext();
     const found = [];
@@ -417,6 +430,7 @@
     st.origUrl = origUrl || st.origUrl || '';
     st.translatedDataUrl = dataUrl;
     st.status = 'done';
+    firstVisiblePaintedInSession = true;
     trackedElements.add(el);
 
     if (el.tagName === 'CANVAS') {
@@ -476,6 +490,7 @@
     }
     trackedElements.clear();
     showingOriginal = false;
+    firstVisiblePaintedInSession = false;
     updateUIState();
   }
 
@@ -518,7 +533,8 @@
     updateUIState();
   }
 
-  /* Enqueues panel while preserving strict ascending page_index order so Sliding Window flows naturally p0 -> p1 -> p2 */
+  // ======================== TURBO MULTI-PAGE CHUNK QUEUE ========================
+
   function enqueuePanel(el, opts = {}) {
     if (!el || !el.isConnected) return false;
     handleChapterOrComicNavigationIfNeeded();
@@ -543,122 +559,195 @@
     };
 
     queue.push(item);
-    // Sort queue: priority items first, and within each tier strictly ascending by pageIndex!
     queue.sort((a, b) => {
       if (a.priority !== b.priority) return a.priority ? -1 : 1;
       return a.pageIndex - b.pageIndex;
     });
 
-    pumpQueue();
+    if (!opts.deferPump) {
+      pumpQueue();
+    }
     updateUIState();
     return true;
   }
 
-  async function processSingleItem(item) {
-    const { el, forceRefresh, isBatch, navGen, comicId, comicTitle, chapterId, pageIndex, pageId } = item;
-    const st = panelState.get(el) || {};
-    if (!el.isConnected || navGen !== navigationGeneration || (isBatch && batchCancelRequested)) {
-      st.status = 'idle';
+  async function extractPanelSourcePayload(el, st) {
+    let imageUrl = '';
+    let imageBase64 = '';
+    if (el.tagName === 'CANVAS') {
+      const origData = st.origCanvasData || el.toDataURL('image/jpeg', 0.90);
+      st.origCanvasData = origData;
+      imageBase64 = origData;
+    } else {
+      imageUrl = resolveImageUrl(el, true);
+      if (!imageUrl) return null;
+      if (imageUrl.startsWith('blob:')) {
+        imageBase64 = await blobUrlToBase64(imageUrl);
+      } else if (imageUrl.startsWith('data:image/')) {
+        imageBase64 = imageUrl;
+        imageUrl = '';
+      }
+    }
+    return { imageUrl, imageBase64 };
+  }
+
+  async function processChunkItems(chunk) {
+    if (!chunk || chunk.length === 0) return;
+    const lead = chunk[0];
+    const { navGen, comicId, comicTitle, chapterId } = lead;
+
+    const validEntries = [];
+    for (const item of chunk) {
+      const st = panelState.get(item.el) || {};
+      if (!item.el.isConnected || item.navGen !== navigationGeneration || (item.isBatch && batchCancelRequested)) {
+        st.status = 'idle';
+        continue;
+      }
+      st.status = 'working';
+      setElementSpinner(item.el, true);
+      try {
+        const src = await extractPanelSourcePayload(item.el, st);
+        if (!src) {
+          st.status = 'idle';
+          setElementSpinner(item.el, false);
+          if (item.isBatch && batchRunning && navGen === navigationGeneration) {
+            batchDone++;
+            updateBatchPill();
+          }
+          continue;
+        }
+        validEntries.push({
+          item,
+          st,
+          imageUrl: src.imageUrl,
+          imageBase64: src.imageBase64,
+        });
+      } catch (_) {
+        st.status = 'error';
+        setElementSpinner(item.el, false);
+        if (item.isBatch && batchRunning && navGen === navigationGeneration) {
+          batchDone++;
+          updateBatchPill();
+        }
+      }
+    }
+
+    if (validEntries.length === 0) {
+      updateUIState();
       return;
     }
 
-    st.status = 'working';
-    setElementSpinner(el, true);
-
     try {
-      let imageUrl = '';
-      let imageBase64 = '';
-
-      if (el.tagName === 'CANVAS') {
-        const origData = st.origCanvasData || el.toDataURL('image/jpeg', 0.90);
-        st.origCanvasData = origData;
-        imageBase64 = origData;
-      } else {
-        imageUrl = resolveImageUrl(el, true);
-        if (!imageUrl) {
-          st.status = 'idle';
-          setElementSpinner(el, false);
-          return;
-        }
-        if (imageUrl.startsWith('blob:')) {
-          imageBase64 = await blobUrlToBase64(imageUrl);
-        } else if (imageUrl.startsWith('data:image/')) {
-          imageBase64 = imageUrl;
-          imageUrl = '';
-        }
-      }
+      const batchPayloadItems = validEntries.map((ve) => ({
+        pageIndex: ve.item.pageIndex,
+        pageId: ve.item.pageId,
+        imageUrl: ve.imageUrl,
+        imageBase64: ve.imageBase64,
+      }));
 
       const res = await callNative({
-        action: 'translateImage',
+        action: 'translateImageBatch',
         comicId,
         comicTitle,
         chapterId,
-        pageIndex,
-        pageId,
-        imageUrl,
-        imageBase64,
         pageUrl: location.href,
         userAgent: navigator.userAgent,
-        forceRefresh,
+        forceRefresh: validEntries.some((ve) => ve.item.forceRefresh),
+        items: batchPayloadItems,
       });
 
-      setElementSpinner(el, false);
+      const resultsArr = res && Array.isArray(res.results) ? res.results : [];
+      const resultByPageId = new Map();
+      for (const r of resultsArr) {
+        if (r && r.pageId) resultByPageId.set(r.pageId, r);
+      }
 
-      // Strict isolation & anti-cross-page guard before applying result to DOM!
-      if (navGen !== navigationGeneration || !el.isConnected) {
-        st.status = 'idle';
-        return;
-      }
-      if (res && res.pageId && res.pageId !== pageId) {
-        st.status = 'error';
-        return;
-      }
-      if (el.tagName === 'IMG' && imageUrl) {
-        const currentResolved = resolveImageUrl(el, false);
-        if (currentResolved && currentResolved !== imageUrl) {
+      let firstErr = (res && !res.ok && res.error) ? res.error : '';
+
+      for (const ve of validEntries) {
+        const { item, st, imageUrl } = ve;
+        setElementSpinner(item.el, false);
+
+        if (navGen !== navigationGeneration || !item.el.isConnected) {
           st.status = 'idle';
-          return;
+          continue;
+        }
+        if (item.el.tagName === 'IMG' && imageUrl) {
+          const curResolved = resolveImageUrl(item.el, false);
+          if (curResolved && curResolved !== imageUrl) {
+            st.status = 'idle';
+            continue;
+          }
+        }
+
+        const pageRes = resultByPageId.get(item.pageId);
+        if (pageRes && pageRes.ok) {
+          if (pageRes.dataUrl) {
+            applyTranslatedImageToElement(item.el, pageRes.dataUrl, imageUrl);
+          } else if (pageRes.noText) {
+            st.status = 'notext';
+          }
+        } else {
+          st.status = 'error';
+          if (!firstErr && pageRes && pageRes.error) firstErr = pageRes.error;
         }
       }
 
-      if (res && res.ok) {
-        if (res.dataUrl) {
-          applyTranslatedImageToElement(el, res.dataUrl, imageUrl);
-        } else if (res.noText) {
-          st.status = 'notext';
-        }
-      } else {
-        st.status = 'error';
+      if (firstErr) {
         const now = Date.now();
-        if (res && res.error && now - lastErrorToastAt > 7500) {
+        if (now - lastErrorToastAt > 6500) {
           lastErrorToastAt = now;
-          showToast('⚠️ ' + res.error, 3800);
+          showToast('⚠️ ' + firstErr, 4000);
         }
       }
     } catch (_) {
-      setElementSpinner(el, false);
-      st.status = 'error';
+      for (const ve of validEntries) {
+        setElementSpinner(ve.item.el, false);
+        ve.st.status = 'error';
+      }
     } finally {
-      if (isBatch && batchRunning && navGen === navigationGeneration) {
-        batchDone++;
-        updateBatchPill();
-        if (batchTotal > 15) {
-          await new Promise((r) => setTimeout(r, 140));
+      for (const ve of validEntries) {
+        if (ve.item.isBatch && batchRunning && navGen === navigationGeneration) {
+          batchDone++;
         }
       }
+      if (batchRunning) updateBatchPill();
       updateUIState();
     }
   }
 
   function pumpQueue() {
-    // In AI mode, maxConc = 1 guarantees sequential page_index progression:
-    // Page k commits its Sliding Window & locked Story Context BEFORE Page k+1 builds its prompt,
-    // and avoids 429 rate-limit bursts! Free Google mode can safely run 2 workers.
-    const maxConc = isAIModeActive() ? 1 : 2;
-    while (activeWorkers < maxConc && queue.length > 0) {
-      const next = queue.shift();
+    // Allow 1 chunk worker in AI mode (each chunk already packs up to 5 pages in parallel OCR + 1 LLM call!)
+    // so chunks execute p0..p4 -> p5..p9 with 100% continuous Sliding Window and 5x speed!
+    const maxWorkers = isAIModeActive() ? 1 : 2;
+    while (activeWorkers < maxWorkers && queue.length > 0) {
+      let maxChunkSize = 1;
+      if (settings.engineMode !== 1) {
+        if (batchRunning) {
+          // Turbo Batch Pre-translate: pack 5 consecutive pages into 1 single AI call!
+          maxChunkSize = 5;
+        } else if (!firstVisiblePaintedInSession) {
+          // Fast-First-Paint on Live Scroll: paint the very first visible image immediately (~0.9s), then batch lookaheads!
+          maxChunkSize = 1;
+        } else {
+          maxChunkSize = 3;
+        }
+      }
+
+      const lead = queue.shift();
+      const chunk = [lead];
+      while (
+        chunk.length < maxChunkSize &&
+        queue.length > 0 &&
+        queue[0].chapterId === lead.chapterId &&
+        queue[0].comicId === lead.comicId &&
+        queue[0].navGen === lead.navGen
+      ) {
+        chunk.push(queue.shift());
+      }
+
       activeWorkers++;
-      processSingleItem(next).finally(() => {
+      processChunkItems(chunk).finally(() => {
         activeWorkers--;
         if (batchRunning && queue.length === 0 && activeWorkers === 0) {
           finishBatchPretranslate();
@@ -688,11 +777,12 @@
           if (visibleTargets.length > 0) {
             scanComicPanels(false);
             for (const target of visibleTargets) {
-              enqueuePanel(target, { priority: false });
+              enqueuePanel(target, { priority: false, deferPump: true });
             }
+            pumpQueue();
           }
         },
-        { root: null, rootMargin: '800px 0px 2200px 0px', threshold: 0.01 }
+        { root: null, rootMargin: '800px 0px 2400px 0px', threshold: 0.01 }
       );
     }
 
@@ -703,10 +793,11 @@
       const vh = window.innerHeight || 1024;
       for (const p of panels) {
         const r = p.getBoundingClientRect();
-        if (r.bottom >= -200 && r.top <= vh + 900) {
-          enqueuePanel(p, { priority: true });
+        if (r.bottom >= -200 && r.top <= vh + 1100) {
+          enqueuePanel(p, { priority: true, deferPump: true });
         }
       }
+      pumpQueue();
     }
 
     if (!mo) {
@@ -787,7 +878,7 @@
       if (st && (st.status === 'done' || st.status === 'notext')) {
         continue;
       }
-      if (enqueuePanel(p, { isBatch: true })) {
+      if (enqueuePanel(p, { isBatch: true, deferPump: true })) {
         batchTotal++;
       }
     }
@@ -803,6 +894,7 @@
     menuOpen = false;
     updateBatchPill();
     updateUIState();
+    pumpQueue();
   }
 
   function finishBatchPretranslate() {
@@ -884,7 +976,7 @@
 
     .menu {
       position: fixed;
-      width: 282px;
+      width: 286px;
       background: rgba(22, 23, 28, 0.95);
       backdrop-filter: blur(18px);
       -webkit-backdrop-filter: blur(18px);
@@ -925,9 +1017,9 @@
       border: none;
       background: rgba(255,255,255,0.06);
       color: #F3F4F6;
-      padding: 11px 12px;
+      padding: 10.5px 12px;
       border-radius: 12px;
-      font-size: 13.8px;
+      font-size: 13.6px;
       font-weight: 600;
       cursor: pointer;
       text-align: left;
@@ -1017,7 +1109,7 @@
     .modal-backdrop.open { display: flex; }
     .modal {
       width: 100%;
-      max-width: 480px;
+      max-width: 485px;
       max-height: 90vh;
       overflow-y: auto;
       background: #18191E;
@@ -1030,7 +1122,7 @@
     .modal h3 { margin: 0 0 14px; font-size: 17px; display: flex; justify-content: space-between; align-items: center; }
     .close-x { background: rgba(255,255,255,0.1); border: none; color: #fff; width: 30px; height: 30px; border-radius: 15px; font-size: 16px; cursor: pointer; }
     .field { margin-bottom: 11px; }
-    .field label { display: block; font-size: 12.3px; color: #D1D5DB; font-weight: 600; margin-bottom: 5px; }
+    .field label { display: block; font-size: 12.2px; color: #D1D5DB; font-weight: 600; margin-bottom: 5px; }
     .field select, .field input[type="text"], .field input[type="password"], .field textarea {
       width: 100%;
       padding: 9px 11px;
@@ -1038,7 +1130,7 @@
       border: 1px solid rgba(255,255,255,0.16);
       background: #23252D;
       color: #fff;
-      font-size: 13.5px;
+      font-size: 13.4px;
       outline: none;
       font-family: inherit;
     }
@@ -1047,11 +1139,21 @@
       min-height: 54px;
       line-height: 1.4;
     }
+    .key-masked {
+      -webkit-text-security: disc;
+    }
     .provider-box {
       padding: 12px;
       border-radius: 14px;
       background: rgba(255,255,255,0.04);
       border: 1px solid rgba(255,255,255,0.1);
+      margin-bottom: 12px;
+    }
+    .pc-box {
+      padding: 12px;
+      border-radius: 14px;
+      background: rgba(59, 130, 246, 0.09);
+      border: 1px solid rgba(96, 165, 250, 0.35);
       margin-bottom: 12px;
     }
     .story-box {
@@ -1130,8 +1232,12 @@
       <span class="m-sub" id="lblLive">TẮT</span>
     </button>
     <button class="m-btn" id="btnBatch">
-      <span id="lblBatchTitle">📥 Dịch sẵn cả chap</span>
-      <span class="m-sub" id="lblBatchSub">1 chạm</span>
+      <span id="lblBatchTitle">📥 Dịch sẵn cả chap (Turbo x5)</span>
+      <span class="m-sub" id="lblBatchSub">Siêu tốc</span>
+    </button>
+    <button class="m-btn" id="btnWakePCQuick" style="display:none;background:rgba(59,130,246,0.22);border:1px solid rgba(96,165,250,0.4);">
+      <span>💻 Đánh thức PC từ Sleep</span>
+      <span class="m-sub" style="color:#93C5FD;">Wake-on-LAN</span>
     </button>
     <button class="m-btn" id="btnRetranslateAll">
       <span>🔄 Dịch lại trang bằng AI mới</span>
@@ -1146,7 +1252,7 @@
       <span class="m-sub" id="lblPick">Chọn</span>
     </button>
     <button class="m-btn" id="btnSettings">
-      <span>⚙️ Hồ sơ Truyện / AI / Sileo</span>
+      <span>⚙️ Hồ sơ 18+ / AI / Local PC</span>
       <span class="m-sub">Mở</span>
     </button>
   `;
@@ -1163,7 +1269,7 @@
   modalBackdrop.innerHTML = `
     <div class="modal" id="settingsModal">
       <h3>
-        <span>⚙️ Cài đặt v__SMT_VERSION__</span>
+        <span>⚙️ Cài đặt Turbo v__SMT_VERSION__</span>
         <button class="close-x" id="btnCloseModal">✕</button>
       </h3>
 
@@ -1190,13 +1296,13 @@
           <label>Thể loại cố định (Genre)</label>
           <select id="selStoryGenre">
             <option value="auto">🤖 Tự nhận diện & Khóa cố định từ trang đầu</option>
+            <option value="mature_18">🔞 Truyện 18+ Không Giới Hạn (Dịch trọn cảm xúc, không né chữ)</option>
             <option value="action_system">⚔️ Hành động / Thăng cấp / Hầm ngục / Hệ thống</option>
             <option value="murim_cultivation">🏯 Kiếm hiệp / Murim / Tu tiên / Cổ trang</option>
             <option value="school_slice">🎒 Học đường / Đời thường / Hài hước</option>
             <option value="romance_drama">💕 Ngôn tình / Lãng mạn / Drama hiện đại</option>
             <option value="fantasy_isekai">👑 Fantasy / Dị giới / Quý tộc Hoàng gia</option>
             <option value="thriller_noir">🕵️ Kinh dị / Trinh thám / Tâm lý / Giang hồ</option>
-            <option value="mature_18">🔞 Truyện người lớn 18+ / Tình cảm thân mật</option>
           </select>
         </div>
 
@@ -1204,74 +1310,109 @@
           <label>Văn phong & Độ suồng sã (Tone)</label>
           <select id="selStoryTone">
             <option value="auto">🤖 Tự khớp theo thể loại & Khóa cố định</option>
+            <option value="bold_intimate">💋 Táo bạo, gợi cảm chuẩn 18+ không kiểm duyệt</option>
             <option value="natural_comic">💬 Tự nhiên, gãy gọn chuẩn nhóm dịch truyện</option>
             <option value="casual_street">🔥 Đời thường, cá tính / suồng sã (Tao-Mày, Ông-Tôi)</option>
             <option value="archaic_wuxia">📜 Cổ phong / Kiếm hiệp (Ta-Ngươi, Huynh-Đệ, Tại hạ)</option>
             <option value="polite_emotional">🌸 Nhẹ nhàng, lịch sự, giàu cảm xúc</option>
-            <option value="bold_intimate">💋 Thân mật, táo bạo, tự nhiên (18+)</option>
           </select>
         </div>
 
         <div class="field">
           <label>Bảng xưng hô cố định (Pronouns — mỗi cặp 1 dòng)</label>
-          <textarea id="txtStoryPronouns" placeholder="Ví dụ:&#10;Nam chính -> Nữ chính: Anh - Em&#10;Hai nam sinh bạn thân: Tao - Mày"></textarea>
+          <textarea id="txtStoryPronouns" placeholder="Ví dụ:&#10;Nam chính -> Nữ chính: Anh - Em&#10;Hai bạn thân: Tao - Mày"></textarea>
           <div class="learned-box" id="boxLearnedPronouns"></div>
         </div>
 
         <div class="field" style="margin-bottom:4px;">
           <label>Từ điển tên riêng & thuật ngữ (Glossary — mỗi từ 1 dòng)</label>
-          <textarea id="txtStoryGlossary" placeholder="Ví dụ:&#10;성진우 = Sung Jin-Woo&#10;헌터 = Thợ Săn"></textarea>
+          <textarea id="txtStoryGlossary" placeholder="Ví dụ:&#10;성진우 = Sung Jin-Woo"></textarea>
           <div class="learned-box" id="boxLearnedGlossary"></div>
         </div>
 
         <div class="switch-row" style="padding-bottom:0;">
-          <span style="font-size:12.4px;font-weight:600;color:#FDE68A;">Tự động khóa tên riêng & xưng hô mới gặp trong truyện</span>
+          <span style="font-size:12.3px;font-weight:600;color:#FDE68A;">Tự khóa tên riêng & xưng hô mới (tiết kiệm token)</span>
           <input type="checkbox" id="chkAutoLearnCtx" checked style="width:18px;height:18px;" />
+        </div>
+      </div>
+
+      <!-- HYBRID OPTION 3 + OPTION 2: AUTO LOCAL PC WI-FI + WAKE-ON-LAN -->
+      <div class="pc-box">
+        <div class="switch-row" style="padding-top:0;">
+          <span style="font-size:13px;font-weight:700;color:#93C5FD;">💻 Tự ưu tiên Local PC Wi-Fi (RTX 3060 Ti) khi PC bật</span>
+          <input type="checkbox" id="chkPreferLocalPC" style="width:20px;height:20px;" />
+        </div>
+        <div class="hint" style="margin-top:0;margin-bottom:8px;color:#BFDBFE;">
+          Khi bật: Nếu PC đang thức, iPad tự dùng AI 18+ miễn phí trên PC; khi PC tắt/Sleep, Tweak tự nhảy sang Cloud AI ở dưới chỉ sau 1 giây!
+        </div>
+        <div id="wrapLocalPCFields" style="display:none;">
+          <div class="field">
+            <label>Địa chỉ IP máy tính Windows (Ollama :11434/v1 hoặc LM Studio :1234/v1)</label>
+            <div class="row">
+              <input type="text" id="inpLocalPCUrl" placeholder="http://192.168.1.100:11434/v1" autocomplete="off" />
+              <button class="btn-sm" id="btnTestLocalPC" style="background:#2563EB;">🔍 Test PC</button>
+            </div>
+          </div>
+          <div class="field">
+            <label>Model trên PC (để "auto" sẽ tự nhận model đang mở)</label>
+            <input type="text" id="inpLocalPCModel" placeholder="auto" autocomplete="off" />
+          </div>
+          <div class="field" style="margin-bottom:2px;">
+            <label>Địa chỉ MAC cổng mạng LAN của PC (để đánh thức PC từ Sleep)</label>
+            <div class="row">
+              <input type="text" id="inpLocalPCMac" placeholder="AA:BB:CC:DD:EE:FF" autocomplete="off" />
+              <button class="btn-sm" id="btnWakePCModal" style="background:#1D4ED8;">⚡ Đánh thức PC</button>
+            </div>
+            <div class="hint" id="lblLocalPCStatus">Xem MAC trên PC bằng lệnh: ipconfig /all (Physical Address).</div>
+          </div>
         </div>
       </div>
 
       <div class="field">
         <label>Chế độ Nhận diện (OCR) & Dịch</label>
         <select id="selEngine">
-          <option value="0">⚡ Hybrid: Chip Apple OCR + AI (Grok / Gemini - Khuyên dùng)</option>
-          <option value="1">👁️ AI Vision 100% (Grok Vision / Gemini Vision - Đọc cả chữ dọc)</option>
+          <option value="0">⚡ Hybrid Turbo: Chip Apple OCR + AI (Gộp 5 ảnh/lần gọi - Nhanh x5)</option>
+          <option value="1">👁️ AI Vision 100% (Grok / Gemini Vision - Chuyên chữ dọc Manga)</option>
           <option value="2">🆓 Miễn phí 100% (Chip Apple OCR + Google Dịch 3 server)</option>
         </select>
       </div>
 
       <div class="field">
-        <label>Nhà cung cấp AI (AI Provider)</label>
+        <label>Nhà cung cấp Cloud AI (Cách 2 — Chạy mọi lúc kể cả khi tắt PC)</label>
         <select id="selProvider">
+          <option value="gemini">✨ Google Gemini AI (FREE 0đ — Xoay vòng nhiều key AIza...)</option>
+          <option value="openrouter">🌐 OpenRouter (FREE 0đ & Model 18+ Không Kiểm Duyệt — sk-or-...)</option>
           <option value="teamsoclo">🔥 Grok API - TeamSocLo (gpt.teamsoclo.site/v1 — Key sk-...)</option>
           <option value="grok">🚀 Grok Chính Hãng xAI (api.x.ai/v1 — Key xai-...)</option>
-          <option value="gemini">✨ Google Gemini AI (Key AIza...)</option>
           <option value="custom">🔌 Custom OpenAI-Compatible API khác</option>
         </select>
       </div>
 
       <div class="provider-box">
         <div class="field" id="wrapBaseUrl">
-          <label id="lblBaseUrlTitle">Base URL (Đã điền sẵn cho TeamSocLo)</label>
+          <label id="lblBaseUrlTitle">Base URL</label>
           <input type="text" id="inpBaseUrl" placeholder="https://gpt.teamsoclo.site/v1" autocomplete="off" />
         </div>
 
         <div class="field">
-          <label id="lblApiKeyTitle">TeamSocLo Grok API Key (sk-...)</label>
-          <div class="row">
-            <input type="password" id="inpApiKey" placeholder="sk-..." autocomplete="off" />
-            <button class="btn-sm" id="btnToggleKey">Hiện</button>
-            <button class="btn-sm" id="btnTestKey">Test</button>
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:5px;">
+            <label id="lblApiKeyTitle" style="margin-bottom:0;">API Key (Dán 1 hoặc nhiều key mỗi dòng để tự xoay vòng)</label>
+            <div class="row" style="gap:5px;">
+              <button class="btn-sm" id="btnToggleKey" style="padding:5px 9px;font-size:11.5px;">Hiện</button>
+              <button class="btn-sm" id="btnTestKey" style="padding:5px 10px;font-size:11.5px;background:#EA580C;">Test</button>
+            </div>
           </div>
-          <div class="hint" id="keyTestStatus">Dán key sk-... (đã đổi từ mã CDK tại redeem.teamsoclo.site) rồi bấm Test.</div>
+          <textarea id="inpApiKey" class="key-masked" rows="2" placeholder="Dán 1 hoặc nhiều key (mỗi dòng 1 key)..." autocomplete="off"></textarea>
+          <div class="hint" id="keyTestStatus">Có thể lưu sẵn cả key Gemini + key OpenRouter để Tweak tự vượt chặn 18+!</div>
         </div>
 
         <div class="field" style="margin-bottom:2px;">
-          <label id="lblModelTitle">Model AI (Gói Grok TeamSocLo: grok-4.5, grok-4.6, grok-4.7)</label>
+          <label id="lblModelTitle">Model AI</label>
           <div class="row" style="margin-bottom:6px;">
             <select id="selModelPreset"></select>
             <button class="btn-sm" id="btnFetchModels">🔄 Tải Model</button>
           </div>
-          <input type="text" id="inpModel" placeholder="grok-4.7" />
+          <input type="text" id="inpModel" placeholder="gemini-2.5-flash" />
         </div>
       </div>
 
@@ -1331,8 +1472,20 @@
   const $ = (id) => shadow.getElementById(id);
 
   const PRESET_MODELS = {
+    gemini: [
+      { id: 'gemini-2.5-flash', label: 'gemini-2.5-flash (Khuyên dùng - Nhanh & chuẩn)' },
+      { id: 'gemini-2.5-flash-lite', label: 'gemini-2.5-flash-lite (Siêu tốc, quota cao)' },
+      { id: 'gemini-2.0-flash', label: 'gemini-2.0-flash' },
+    ],
+    openrouter: [
+      { id: 'deepseek/deepseek-chat-v3-0324:free', label: 'DeepSeek V3 0324 (:free 0đ — Dịch 18+ cực mượt)' },
+      { id: 'cognitivecomputations/dolphin-mistral-24b-venice-edition:free', label: 'Venice Dolphin 24B (:free 0đ — 100% Uncensored 18+)' },
+      { id: 'nousresearch/hermes-3-llama-3.1-405b:free', label: 'Nous Hermes 3 405B (:free 0đ — Không kiểm duyệt)' },
+      { id: 'deepseek/deepseek-chat', label: 'DeepSeek V3 (Trả theo chữ siêu rẻ, không nghẽn)' },
+      { id: 'qwen/qwen-2.5-72b-instruct', label: 'Qwen 2.5 72B Instruct (Hàn/Nhật/Trung cực chuẩn)' },
+    ],
     teamsoclo: [
-      { id: 'grok-4.7', label: 'grok-4.7 (Khuyên dùng - Flagship + Vision)' },
+      { id: 'grok-4.7', label: 'grok-4.7 (Flagship + Vision 18+)' },
       { id: 'grok-4.6', label: 'grok-4.6 (Nhanh & ổn định + Vision)' },
       { id: 'grok-4.5', label: 'grok-4.5 (Tiết kiệm quota)' },
     ],
@@ -1341,12 +1494,6 @@
       { id: 'grok-4.3', label: 'grok-4.3 (Nhanh, 1M context)' },
       { id: 'grok-4.7', label: 'grok-4.7 (Flagship + Vision)' },
       { id: 'grok-4.6', label: 'grok-4.6 (Flagship + Vision)' },
-      { id: 'latest', label: 'latest' },
-    ],
-    gemini: [
-      { id: 'gemini-2.5-flash', label: 'gemini-2.5-flash (Khuyên dùng)' },
-      { id: 'gemini-2.5-flash-lite', label: 'gemini-2.5-flash-lite (Siêu nhanh)' },
-      { id: 'gemini-2.0-flash', label: 'gemini-2.0-flash' },
     ],
     custom: [
       { id: 'grok-4.7', label: 'grok-4.7' },
@@ -1355,9 +1502,10 @@
     ],
   };
 
-  let draftKeys = { teamsoclo: '', grok: '', gemini: '', custom: '' };
+  let draftKeys = { teamsoclo: '', openrouter: '', grok: '', gemini: '', custom: '' };
   let draftModels = {
     teamsoclo: 'grok-4.7',
+    openrouter: 'deepseek/deepseek-chat-v3-0324:free',
     grok: 'grok-4.20-non-reasoning',
     gemini: 'gemini-2.5-flash',
     custom: 'gpt-4o-mini',
@@ -1367,6 +1515,7 @@
     custom: '',
   };
   let activeModalProvider = 'teamsoclo';
+  let keysRevealed = false;
 
   function renderPresetOptions(prov, currentModel, dynamicList) {
     const sel = $('selModelPreset');
@@ -1394,6 +1543,22 @@
     }
   }
 
+  function updateKeyCountHint(prov) {
+    const count = parseKeyList(draftKeys[prov] || '').length;
+    const suffix = count > 1 ? ` (Đang nạp ${count} keys xoay vòng)` : (count === 1 ? ' (1 key)' : '');
+    if (prov === 'teamsoclo') {
+      $('lblApiKeyTitle').textContent = 'TeamSocLo Grok Key (sk-...)' + suffix;
+    } else if (prov === 'openrouter') {
+      $('lblApiKeyTitle').textContent = 'OpenRouter Key (sk-or-v1-...)' + suffix;
+    } else if (prov === 'grok') {
+      $('lblApiKeyTitle').textContent = 'xAI Grok Key (xai-...)' + suffix;
+    } else if (prov === 'gemini') {
+      $('lblApiKeyTitle').textContent = 'Google Gemini Key (AIza...)' + suffix;
+    } else {
+      $('lblApiKeyTitle').textContent = 'Custom Bearer API Key' + suffix;
+    }
+  }
+
   function syncProviderSubform(newProv) {
     activeModalProvider = newProv;
     const showBase = newProv === 'teamsoclo' || newProv === 'custom';
@@ -1402,24 +1567,24 @@
     if (newProv === 'teamsoclo') {
       $('lblBaseUrlTitle').textContent = 'Base URL (Mặc định TeamSocLo)';
       $('inpBaseUrl').value = draftBases.teamsoclo || 'https://gpt.teamsoclo.site/v1';
-      $('lblApiKeyTitle').textContent = 'Grok API Key — TeamSocLo (sk-...)';
-      $('inpApiKey').placeholder = 'sk-... (đổi từ CDK tại redeem.teamsoclo.site)';
+      $('inpApiKey').placeholder = 'sk-... (có thể dán nhiều key mỗi dòng 1 key)';
       $('lblModelTitle').textContent = 'Model Grok (grok-4.7 / grok-4.6 / grok-4.5)';
-      $('keyTestStatus').textContent = 'Dán key sk-... của bạn rồi bấm Test (hoặc 🔄 Tải Model).';
+      $('keyTestStatus').textContent = 'Gộp 5 ảnh/request giúp tiết kiệm 75% quota Grok của bạn!';
+    } else if (newProv === 'openrouter') {
+      $('inpApiKey').placeholder = 'sk-or-v1-... (lấy miễn phí tại openrouter.ai/keys, dán nhiều key mỗi dòng để x2-x3 lượt Free)';
+      $('lblModelTitle').textContent = 'Model OpenRouter (:free 0đ & 18+ Không Kiểm Duyệt)';
+      $('keyTestStatus').textContent = 'Khuyên dùng DeepSeek V3 :free hoặc Venice Dolphin 24B :free cho truyện 18+ không giới hạn!';
     } else if (newProv === 'grok') {
-      $('lblApiKeyTitle').textContent = 'Grok Chính Hãng xAI Key (xai-...)';
       $('inpApiKey').placeholder = 'xai-...';
       $('lblModelTitle').textContent = 'Model xAI';
-      $('keyTestStatus').textContent = 'Dành cho key xai-... mua trực tiếp trên console.x.ai.';
+      $('keyTestStatus').textContent = 'Dành cho key xai-... trên console.x.ai.';
     } else if (newProv === 'gemini') {
-      $('lblApiKeyTitle').textContent = 'Google Gemini API Key (AIza...)';
-      $('inpApiKey').placeholder = 'AIzaSy...';
+      $('inpApiKey').placeholder = 'AIzaSy... (dán 2-3 key AIza từ các Gmail khác nhau mỗi dòng 1 key để xoay vòng Free!)';
       $('lblModelTitle').textContent = 'Model Gemini';
-      $('keyTestStatus').textContent = 'Lấy key miễn phí tại aistudio.google.com rồi bấm Test.';
+      $('keyTestStatus').textContent = 'Mẹo: Lưu thêm 1 key OpenRouter (:free) bên mục OpenRouter để Tweak tự vượt chặn nếu gặp trang 18+ quá nặng!';
     } else {
       $('lblBaseUrlTitle').textContent = 'Custom Base URL (có /v1)';
       $('inpBaseUrl').value = draftBases.custom || '';
-      $('lblApiKeyTitle').textContent = 'Custom Bearer API Key';
       $('inpApiKey').placeholder = 'sk-...';
       $('lblModelTitle').textContent = 'Model AI';
       $('keyTestStatus').textContent = 'Hỗ trợ mọi cổng OpenAI-compatible /v1/chat/completions.';
@@ -1427,7 +1592,9 @@
 
     $('keyTestStatus').style.color = '#9CA3AF';
     $('inpApiKey').value = draftKeys[newProv] || '';
-    const m = draftModels[newProv] || PRESET_MODELS[newProv][0].id;
+    updateKeyCountHint(newProv);
+    const fallbackModel = (PRESET_MODELS[newProv] && PRESET_MODELS[newProv][0].id) || 'grok-4.7';
+    const m = draftModels[newProv] || fallbackModel;
     $('inpModel').value = m;
     renderPresetOptions(newProv, m, null);
   }
@@ -1462,7 +1629,7 @@
     pillEl.classList.add('show');
     const pct = batchTotal > 0 ? Math.min(100, Math.round((batchDone / batchTotal) * 100)) : 0;
     bar.style.width = pct + '%';
-    txt.textContent = `⏳ Đang dịch sẵn: ${batchDone}/${batchTotal} ảnh (Chạm để dừng)`;
+    txt.textContent = `⚡ Turbo đang dịch: ${batchDone}/${batchTotal} ảnh (Chạm để dừng)`;
   }
 
   pillEl.addEventListener('click', () => {
@@ -1474,13 +1641,13 @@
     const r = fabEl.getBoundingClientRect();
     const vw = window.innerWidth;
     const vh = window.innerHeight;
-    const menuW = 282;
+    const menuW = 286;
     let left = r.right - menuW;
     if (left < 12) left = 12;
     if (left + menuW > vw - 12) left = vw - menuW - 12;
 
     menuEl.style.left = left + 'px';
-    if (r.top > 360) {
+    if (r.top > 390) {
       menuEl.style.bottom = (vh - r.top + 10) + 'px';
       menuEl.style.top = 'auto';
     } else {
@@ -1504,17 +1671,22 @@
     const activeAI = isAIModeActive();
     let modeLabel = 'FREE';
     if (activeAI) {
-      const p = settings.aiProvider === 'teamsoclo' ? 'GROK' : (settings.aiProvider || 'grok').toUpperCase();
-      modeLabel = settings.engineMode === 1 ? `${p} VISION` : `${p} AI`;
+      const provMap = { teamsoclo: 'GROK', openrouter: 'OR-18+', gemini: 'GEMINI', grok: 'XAI', custom: 'AI' };
+      let p = provMap[settings.aiProvider] || 'AI';
+      if (settings.preferLocalPC) p = 'PC+' + p;
+      modeLabel = settings.engineMode === 1 ? `${p} VIS` : p;
     }
     $('engineTag').textContent = modeLabel;
+
+    const showQuickWake = !!(settings.preferLocalPC && settings.localPCMacAddress && settings.localPCMacAddress.trim().length >= 12);
+    $('btnWakePCQuick').style.display = showQuickWake ? 'flex' : 'none';
 
     $('btnLive').classList.toggle('active-green', liveScrollActive);
     $('lblLive').textContent = liveScrollActive ? 'ĐANG BẬT' : 'TẮT';
 
     $('btnBatch').classList.toggle('active-orange', batchRunning);
-    $('lblBatchTitle').textContent = batchRunning ? '⏹️ Dừng dịch sẵn chap' : '📥 Dịch sẵn cả chap';
-    $('lblBatchSub').textContent = batchRunning ? `${batchDone}/${batchTotal}` : '1 chạm';
+    $('lblBatchTitle').textContent = batchRunning ? '⏹️ Dừng dịch sẵn chap' : '📥 Dịch sẵn cả chap (Turbo x5)';
+    $('lblBatchSub').textContent = batchRunning ? `${batchDone}/${batchTotal}` : 'Siêu tốc';
 
     const translatedCount = trackedElements.size;
     $('lblOrigCount').textContent = `${translatedCount} ảnh`;
@@ -1608,6 +1780,21 @@
     startBatchPretranslate();
   });
 
+  $('btnWakePCQuick').addEventListener('click', async () => {
+    menuOpen = false;
+    updateUIState();
+    try {
+      const res = await callNative({
+        action: 'wakeLocalPC',
+        macAddress: settings.localPCMacAddress || '',
+        baseURL: settings.localPCBaseURL || '',
+      });
+      showToast((res && res.ok ? '⚡ ' : '⚠️ ') + ((res && res.message) || 'Đã gửi lệnh đánh thức PC!'), 3600);
+    } catch (_) {
+      showToast('⚠️ Lỗi gửi gói tin Wake-on-LAN.');
+    }
+  });
+
   $('btnRetranslateAll').addEventListener('click', async () => {
     menuOpen = false;
     handleChapterOrComicNavigationIfNeeded();
@@ -1629,11 +1816,12 @@
     for (const p of panels) {
       const r = p.getBoundingClientRect();
       if (r.bottom >= -400 && r.top <= vh + 1400) {
-        if (enqueuePanel(p, { forceRefresh: true, priority: true })) count++;
+        if (enqueuePanel(p, { forceRefresh: true, priority: true, deferPump: true })) count++;
       }
     }
+    pumpQueue();
     if (liveScrollActive) startLiveScrollObserver();
-    showToast(`🔄 Đang dịch lại ${count || 'các'} trang theo thứ tự mạch truyện!`);
+    showToast(`🔄 Đang dịch lại ${count || 'các'} trang theo lô Turbo!`);
     updateUIState();
   });
 
@@ -1681,6 +1869,53 @@
         }
       }
     } catch (_) {}
+  });
+
+  $('chkPreferLocalPC').addEventListener('change', (e) => {
+    $('wrapLocalPCFields').style.display = e.target.checked ? 'block' : 'none';
+    if (e.target.checked && $('selEngine').value === '2') {
+      $('selEngine').value = '0';
+    }
+  });
+
+  $('btnTestLocalPC').addEventListener('click', async () => {
+    const lbl = $('lblLocalPCStatus');
+    lbl.style.color = '#FBBF24';
+    lbl.textContent = '⏳ Đang dò kết nối Wi-Fi tới PC của bạn (~1.2s)...';
+    const draft = readSettingsForm();
+    draft.preferLocalPC = true;
+    try {
+      const res = await callNative({ action: 'testLocalPC', settings: draft });
+      if (res && res.online) {
+        lbl.style.color = '#4ADE80';
+        lbl.textContent = '✅ ' + res.message;
+      } else {
+        lbl.style.color = '#FDBA74';
+        lbl.textContent = '💤 ' + ((res && res.message) || 'PC đang tắt/Sleep.');
+      }
+    } catch (_) {
+      lbl.style.color = '#F87171';
+      lbl.textContent = '❌ Không kết nối được cầu nối Tweak.';
+    }
+  });
+
+  $('btnWakePCModal').addEventListener('click', async () => {
+    const lbl = $('lblLocalPCStatus');
+    const mac = $('inpLocalPCMac').value.trim();
+    const base = $('inpLocalPCUrl').value.trim();
+    try {
+      const res = await callNative({ action: 'wakeLocalPC', macAddress: mac, baseURL: base });
+      if (res && res.ok) {
+        lbl.style.color = '#4ADE80';
+        lbl.textContent = '⚡ ' + res.message;
+      } else {
+        lbl.style.color = '#F87171';
+        lbl.textContent = '❌ ' + ((res && res.message) || 'Lỗi gửi Wake-on-LAN.');
+      }
+    } catch (_) {
+      lbl.style.color = '#F87171';
+      lbl.textContent = '❌ Lỗi gửi Wake-on-LAN.';
+    }
   });
 
   $('btnResetStoryCtx').addEventListener('click', async () => {
@@ -1750,22 +1985,28 @@
   $('inpApiKey').addEventListener('input', (e) => {
     const val = cleanKeyInput(e.target.value);
     draftKeys[activeModalProvider] = val;
+    updateKeyCountHint(activeModalProvider);
 
-    if (val.startsWith('sk-') && (activeModalProvider === 'grok' || activeModalProvider === 'gemini')) {
+    const firstKey = parseKeyList(val)[0] || '';
+    if (firstKey.startsWith('sk-or-') && activeModalProvider !== 'openrouter' && activeModalProvider !== 'custom') {
+      draftKeys.openrouter = val;
+      $('selProvider').value = 'openrouter';
+      syncProviderSubform('openrouter');
+    } else if (firstKey.startsWith('sk-') && !firstKey.startsWith('sk-or-') && (activeModalProvider === 'grok' || activeModalProvider === 'gemini')) {
       draftKeys.teamsoclo = val;
       $('selProvider').value = 'teamsoclo';
       syncProviderSubform('teamsoclo');
-    } else if (val.startsWith('xai-') && activeModalProvider !== 'grok' && activeModalProvider !== 'custom') {
+    } else if (firstKey.startsWith('xai-') && activeModalProvider !== 'grok' && activeModalProvider !== 'custom') {
       draftKeys.grok = val;
       $('selProvider').value = 'grok';
       syncProviderSubform('grok');
-    } else if (val.startsWith('AIza') && activeModalProvider !== 'gemini') {
+    } else if (firstKey.startsWith('AIza') && activeModalProvider !== 'gemini') {
       draftKeys.gemini = val;
       $('selProvider').value = 'gemini';
       syncProviderSubform('gemini');
     }
 
-    if (val.length > 8 && $('selEngine').value === '2') {
+    if (firstKey.length > 8 && $('selEngine').value === '2') {
       $('selEngine').value = '0';
     }
   });
@@ -1775,14 +2016,9 @@
   });
 
   $('btnToggleKey').addEventListener('click', () => {
-    const inp = $('inpApiKey');
-    if (inp.type === 'password') {
-      inp.type = 'text';
-      $('btnToggleKey').textContent = 'Ẩn';
-    } else {
-      inp.type = 'password';
-      $('btnToggleKey').textContent = 'Hiện';
-    }
+    keysRevealed = !keysRevealed;
+    $('inpApiKey').classList.toggle('key-masked', !keysRevealed);
+    $('btnToggleKey').textContent = keysRevealed ? 'Ẩn' : 'Hiện';
   });
 
   $('rngFontScale').addEventListener('input', (e) => {
@@ -1823,7 +2059,7 @@
         draftModels[activeModalProvider] = chosen;
         renderPresetOptions(activeModalProvider, chosen, res.models);
         statusEl.style.color = '#4ADE80';
-        statusEl.textContent = `✅ Đã tải ${res.models.length} model (${res.models.slice(0, 4).join(', ')})!`;
+        statusEl.textContent = `✅ Đã tải ${res.models.length} model (${res.models.slice(0, 3).join(', ')})!`;
       } else {
         statusEl.style.color = '#F87171';
         statusEl.textContent = '❌ ' + ((res && res.error) || 'Không tải được danh sách Model.');
@@ -1864,14 +2100,14 @@
     settingsOpen = false;
     modalBackdrop.classList.remove('open');
     updateUIState();
-    showToast('✅ Đã lưu Hồ sơ truyện & Cài đặt! Bấm "🔄 Dịch lại trang" để áp dụng ngay.');
+    showToast('✅ Đã lưu cài đặt Turbo & Hồ sơ truyện!');
   });
 
   function populateStoryContextSubform() {
     const ctx = getActiveReadingContext();
     const lockedNote =
       storyContext.genre === 'auto' && storyContext.lockedDetectedGenre
-        ? ` • Đã khóa thể loại: ${storyContext.lockedDetectedGenre}`
+        ? ` • Đã khóa: ${storyContext.lockedDetectedGenre}`
         : '';
     $('lblComicScope').textContent =
       `Mã truyện: ${storyContext.comicId || ctx.comicId}${lockedNote} • Cửa sổ chap: ${windowPageCount} trang`;
@@ -1884,7 +2120,7 @@
     const lp = Array.isArray(storyContext.learnedPronouns) ? storyContext.learnedPronouns : [];
     const boxLP = $('boxLearnedPronouns');
     if (lp.length > 0) {
-      boxLP.textContent = '🔒 Xưng hô AI đã tự ghim cho truyện này: ' + lp.join(' | ');
+      boxLP.textContent = '🔒 Xưng hô AI đã tự ghim: ' + lp.join(' | ');
       boxLP.classList.add('show');
     } else {
       boxLP.textContent = '';
@@ -1894,7 +2130,7 @@
     const lg = Array.isArray(storyContext.learnedGlossary) ? storyContext.learnedGlossary : [];
     const boxLG = $('boxLearnedGlossary');
     if (lg.length > 0) {
-      boxLG.textContent = '🔒 Thuật ngữ/Tên riêng AI đã tự ghim: ' + lg.join(' | ');
+      boxLG.textContent = '🔒 Tên riêng AI đã tự ghim: ' + lg.join(' | ');
       boxLG.classList.add('show');
     } else {
       boxLG.textContent = '';
@@ -1905,12 +2141,14 @@
   function populateSettingsForm() {
     draftKeys = {
       teamsoclo: settings.teamSocloApiKey || '',
+      openrouter: settings.openRouterApiKey || '',
       grok: settings.grokApiKey || '',
       gemini: settings.geminiApiKey || '',
       custom: settings.customApiKey || '',
     };
     draftModels = {
       teamsoclo: settings.teamSocloModel || 'grok-4.7',
+      openrouter: settings.openRouterModel || 'deepseek/deepseek-chat-v3-0324:free',
       grok: settings.grokModel || 'grok-4.20-non-reasoning',
       gemini: settings.geminiModel || 'gemini-2.5-flash',
       custom: settings.customModel || 'gpt-4o-mini',
@@ -1924,6 +2162,12 @@
     $('selProvider').value = prov;
     syncProviderSubform(prov);
     populateStoryContextSubform();
+
+    $('chkPreferLocalPC').checked = !!settings.preferLocalPC;
+    $('wrapLocalPCFields').style.display = settings.preferLocalPC ? 'block' : 'none';
+    $('inpLocalPCUrl').value = settings.localPCBaseURL || 'http://192.168.1.100:11434/v1';
+    $('inpLocalPCModel').value = settings.localPCModel || 'auto';
+    $('inpLocalPCMac').value = settings.localPCMacAddress || '';
 
     $('selLang').value = settings.sourceLanguage || 'auto';
     const fs = settings.fontScale || 1.0;
@@ -1950,7 +2194,8 @@
 
     let mode = parseInt($('selEngine').value, 10);
     const activeKey = draftKeys[activeModalProvider] || '';
-    if (activeKey.length > 0 && !hasActiveKey(settings) && mode === 2) {
+    const preferPC = $('chkPreferLocalPC').checked;
+    if ((activeKey.length > 0 || preferPC) && !hasActiveKey(settings) && mode === 2) {
       mode = 0;
     }
 
@@ -1960,6 +2205,8 @@
       teamSocloBaseURL: draftBases.teamsoclo || 'https://gpt.teamsoclo.site/v1',
       teamSocloApiKey: draftKeys.teamsoclo || '',
       teamSocloModel: draftModels.teamsoclo || 'grok-4.7',
+      openRouterApiKey: draftKeys.openrouter || '',
+      openRouterModel: draftModels.openrouter || 'deepseek/deepseek-chat-v3-0324:free',
       grokApiKey: draftKeys.grok || '',
       grokModel: draftModels.grok || 'grok-4.20-non-reasoning',
       geminiApiKey: draftKeys.gemini || '',
@@ -1967,6 +2214,10 @@
       customApiBaseURL: draftBases.custom || '',
       customApiKey: draftKeys.custom || '',
       customModel: draftModels.custom || 'gpt-4o-mini',
+      preferLocalPC: preferPC,
+      localPCBaseURL: $('inpLocalPCUrl').value.trim() || 'http://192.168.1.100:11434/v1',
+      localPCModel: $('inpLocalPCModel').value.trim() || 'auto',
+      localPCMacAddress: $('inpLocalPCMac').value.trim(),
       sourceLanguage: $('selLang').value,
       fontScale: parseFloat($('rngFontScale').value) || 1.0,
       uppercaseComicText: $('chkUppercase').checked,

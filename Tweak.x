@@ -161,6 +161,34 @@ static const char kSMTAttachedControllerKey = 0;
         return;
     }
 
+    if ([action isEqualToString:@"testLocalPC"]) {
+        NSDictionary *draft = [body[@"settings"] isKindOfClass:[NSDictionary class]] ? body[@"settings"] : @{};
+        SMTSettingsManager *tempSettings = [SMTSettingsManager temporaryWithDictionary:draft];
+        [[SMTTranslatorService shared] verifyLocalPCWithSettings:tempSettings
+                                                      completion:^(BOOL online, NSString *msg, NSString * _Nullable detectedModel) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                replyHandler(@{
+                    @"online": @(online),
+                    @"message": msg ?: @"",
+                    @"detectedModel": detectedModel ?: @""
+                }, nil);
+            });
+        }];
+        return;
+    }
+
+    if ([action isEqualToString:@"wakeLocalPC"]) {
+        NSString *mac = [body[@"macAddress"] isKindOfClass:[NSString class]] ? body[@"macAddress"] : @"";
+        NSString *baseURL = [body[@"baseURL"] isKindOfClass:[NSString class]] ? body[@"baseURL"] : @"";
+        NSString *errTxt = nil;
+        BOOL sent = [[SMTTranslatorService shared] sendWakeOnLANWithMacAddress:mac baseURL:baseURL outErrorText:&errTxt];
+        replyHandler(@{
+            @"ok": @(sent),
+            @"message": sent ? @"Đã bắn gói tin Wake-on-LAN qua Wi-Fi! Đợi ~3-5 giây để PC thức dậy từ Sleep." : (errTxt ?: @"Không gửi được Wake-on-LAN.")
+        }, nil);
+        return;
+    }
+
     if ([action isEqualToString:@"listModels"]) {
         NSDictionary *draft = [body[@"settings"] isKindOfClass:[NSDictionary class]] ? body[@"settings"] : @{};
         SMTSettingsManager *tempSettings = [SMTSettingsManager temporaryWithDictionary:draft];
@@ -218,6 +246,31 @@ static const char kSMTAttachedControllerKey = 0;
                 replyHandler(@{@"ok": @NO}, nil);
             }
         });
+        return;
+    }
+
+    if ([action isEqualToString:@"translateImageBatch"]) {
+        WKWebView *wv = message.webView;
+        if (wv) {
+            WKHTTPCookieStore *cookieStore = wv.configuration.websiteDataStore.httpCookieStore;
+            [cookieStore getAllCookies:^(NSArray<NSHTTPCookie *> * _Nonnull cookies) {
+                [[SMTImageProcessor shared] processMangaImageBatchWithParams:body
+                                                                     cookies:cookies
+                                                                  completion:^(NSDictionary *result) {
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        replyHandler(result ?: @{@"ok": @NO}, nil);
+                    });
+                }];
+            }];
+        } else {
+            [[SMTImageProcessor shared] processMangaImageBatchWithParams:body
+                                                                 cookies:nil
+                                                              completion:^(NSDictionary *result) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    replyHandler(result ?: @{@"ok": @NO}, nil);
+                });
+            }];
+        }
         return;
     }
 

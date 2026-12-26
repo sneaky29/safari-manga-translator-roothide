@@ -2,8 +2,10 @@
 #import <UIKit/UIKit.h>
 #import <CommonCrypto/CommonDigest.h>
 
-static NSString * const kSMTDefaultTeamSocloBase = @"https://gpt.teamsoclo.site/v1";
-static NSString * const kSMTDefaultXAIBase       = @"https://api.x.ai/v1";
+static NSString * const kSMTDefaultTeamSocloBase  = @"https://gpt.teamsoclo.site/v1";
+static NSString * const kSMTDefaultOpenRouterBase = @"https://openrouter.ai/api/v1";
+static NSString * const kSMTDefaultXAIBase        = @"https://api.x.ai/v1";
+static NSString * const kSMTDefaultLocalPCBase    = @"http://192.168.1.100:11434/v1";
 
 @implementation SMTTextBlock
 
@@ -29,6 +31,7 @@ static NSString * const kSMTPrefsSuiteKey = @"com.sneaky29.safarimangatranslator
 
 @implementation SMTSettingsManager {
     NSUserDefaults *_defaults;
+    NSMutableDictionary<NSString *, NSNumber *> *_rotationCursorByProvider;
 }
 
 + (instancetype)shared {
@@ -51,11 +54,14 @@ static NSString * const kSMTPrefsSuiteKey = @"com.sneaky29.safarimangatranslator
 - (instancetype)initWithStorage:(BOOL)useStorage {
     self = [super init];
     if (self) {
+        _rotationCursorByProvider = [NSMutableDictionary dictionary];
         _engineMode = SMTEngineModeFreeGoogle;
         _aiProvider = @"teamsoclo";
         _teamSocloBaseURL = kSMTDefaultTeamSocloBase;
         _teamSocloApiKey = @"";
         _teamSocloModel = @"grok-4.7";
+        _openRouterApiKey = @"";
+        _openRouterModel = @"deepseek/deepseek-chat-v3-0324:free";
         _grokApiKey = @"";
         _grokModel = @"grok-4.20-non-reasoning";
         _geminiApiKey = @"";
@@ -63,6 +69,12 @@ static NSString * const kSMTPrefsSuiteKey = @"com.sneaky29.safarimangatranslator
         _customApiBaseURL = @"";
         _customApiKey = @"";
         _customModel = @"gpt-4o-mini";
+
+        _preferLocalPC = NO;
+        _localPCBaseURL = kSMTDefaultLocalPCBase;
+        _localPCModel = @"auto";
+        _localPCMacAddress = @"";
+
         _sourceLanguage = @"auto";
         _uppercaseComicText = YES;
         _fontScale = 1.0;
@@ -84,9 +96,8 @@ static NSString *smt_trim_str(id val) {
     return [(NSString *)val stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
 }
 
-/* Cleans pasted API keys: strips accidental "Bearer ", quotes, spaces, and zero-width characters */
-static NSString *smt_clean_api_key(id val) {
-    NSString *s = smt_trim_str(val);
+static NSString *smt_clean_single_key(NSString *rawToken) {
+    NSString *s = [rawToken stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     if (s.length == 0) return @"";
     NSArray<NSString *> *invis = @[@"\u200B", @"\u200C", @"\u200D", @"\uFEFF", @"\"", @"'"];
     for (NSString *ch in invis) {
@@ -99,6 +110,34 @@ static NSString *smt_clean_api_key(id val) {
     return s;
 }
 
+/* Supports multi-key lists (separated by newline, comma, or semicolon) while cleaning each individual key */
+static NSArray<NSString *> *smt_parse_key_pool(id val) {
+    NSString *raw = smt_trim_str(val);
+    if (raw.length == 0) return @[];
+    NSCharacterSet *seps = [NSCharacterSet characterSetWithCharactersInString:@"\r\n,; "];
+    // Note: strip "Bearer " first so space inside "Bearer sk-..." doesn't split "Bearer" as a token
+    NSRegularExpression *bearerRe = [NSRegularExpression regularExpressionWithPattern:@"(?i)\\bbearer\\s+"
+                                                                              options:0
+                                                                                error:nil];
+    if (bearerRe) {
+        raw = [bearerRe stringByReplacingMatchesInString:raw options:0 range:NSMakeRange(0, raw.length) withTemplate:@""];
+    }
+    NSArray<NSString *> *parts = [raw componentsSeparatedByCharactersInSet:seps];
+    NSMutableArray<NSString *> *out = [NSMutableArray array];
+    for (NSString *part in parts) {
+        NSString *cleaned = smt_clean_single_key(part);
+        if (cleaned.length >= 6 && ![out containsObject:cleaned]) {
+            [out addObject:cleaned];
+        }
+    }
+    return out;
+}
+
+static NSString *smt_normalize_multi_key_string(id val) {
+    NSArray<NSString *> *pool = smt_parse_key_pool(val);
+    return [pool componentsJoinedByString:@"\n"];
+}
+
 - (void)applyDictionary:(NSDictionary *)dict persist:(BOOL)persist {
     if (dict[@"engineMode"] != nil) {
         NSInteger mode = [dict[@"engineMode"] integerValue];
@@ -106,8 +145,8 @@ static NSString *smt_clean_api_key(id val) {
     }
     if ([dict[@"aiProvider"] isKindOfClass:[NSString class]]) {
         NSString *p = smt_trim_str(dict[@"aiProvider"]).lowercaseString;
-        if ([p isEqualToString:@"teamsoclo"] || [p isEqualToString:@"grok"] ||
-            [p isEqualToString:@"gemini"] || [p isEqualToString:@"custom"]) {
+        if ([p isEqualToString:@"teamsoclo"] || [p isEqualToString:@"openrouter"] ||
+            [p isEqualToString:@"grok"] || [p isEqualToString:@"gemini"] || [p isEqualToString:@"custom"]) {
             _aiProvider = p;
         }
     }
@@ -116,21 +155,28 @@ static NSString *smt_clean_api_key(id val) {
         _teamSocloBaseURL = b.length > 0 ? b : kSMTDefaultTeamSocloBase;
     }
     if (dict[@"teamSocloApiKey"] != nil) {
-        _teamSocloApiKey = smt_clean_api_key(dict[@"teamSocloApiKey"]);
+        _teamSocloApiKey = smt_normalize_multi_key_string(dict[@"teamSocloApiKey"]);
     }
     if (dict[@"teamSocloModel"] != nil) {
         NSString *m = smt_trim_str(dict[@"teamSocloModel"]);
         _teamSocloModel = m.length > 0 ? m : @"grok-4.7";
     }
+    if (dict[@"openRouterApiKey"] != nil) {
+        _openRouterApiKey = smt_normalize_multi_key_string(dict[@"openRouterApiKey"]);
+    }
+    if (dict[@"openRouterModel"] != nil) {
+        NSString *m = smt_trim_str(dict[@"openRouterModel"]);
+        _openRouterModel = m.length > 0 ? m : @"deepseek/deepseek-chat-v3-0324:free";
+    }
     if (dict[@"grokApiKey"] != nil) {
-        _grokApiKey = smt_clean_api_key(dict[@"grokApiKey"]);
+        _grokApiKey = smt_normalize_multi_key_string(dict[@"grokApiKey"]);
     }
     if (dict[@"grokModel"] != nil) {
         NSString *m = smt_trim_str(dict[@"grokModel"]);
         _grokModel = m.length > 0 ? m : @"grok-4.20-non-reasoning";
     }
     if (dict[@"geminiApiKey"] != nil) {
-        _geminiApiKey = smt_clean_api_key(dict[@"geminiApiKey"]);
+        _geminiApiKey = smt_normalize_multi_key_string(dict[@"geminiApiKey"]);
     }
     if (dict[@"geminiModel"] != nil) {
         NSString *m = smt_trim_str(dict[@"geminiModel"]);
@@ -140,27 +186,53 @@ static NSString *smt_clean_api_key(id val) {
         _customApiBaseURL = smt_trim_str(dict[@"customApiBaseURL"]);
     }
     if (dict[@"customApiKey"] != nil) {
-        _customApiKey = smt_clean_api_key(dict[@"customApiKey"]);
+        _customApiKey = smt_normalize_multi_key_string(dict[@"customApiKey"]);
     }
     if (dict[@"customModel"] != nil) {
         NSString *m = smt_trim_str(dict[@"customModel"]);
         _customModel = m.length > 0 ? m : @"gpt-4o-mini";
     }
 
-    // Smart auto-migration & prefix routing
-    if ([_grokApiKey hasPrefix:@"sk-"]) {
+    if (dict[@"preferLocalPC"] != nil) {
+        _preferLocalPC = [dict[@"preferLocalPC"] boolValue];
+    }
+    if (dict[@"localPCBaseURL"] != nil) {
+        NSString *lb = smt_trim_str(dict[@"localPCBaseURL"]);
+        _localPCBaseURL = lb.length > 0 ? lb : kSMTDefaultLocalPCBase;
+    }
+    if (dict[@"localPCModel"] != nil) {
+        NSString *lm = smt_trim_str(dict[@"localPCModel"]);
+        _localPCModel = lm.length > 0 ? lm : @"auto";
+    }
+    if (dict[@"localPCMacAddress"] != nil) {
+        _localPCMacAddress = smt_trim_str(dict[@"localPCMacAddress"]);
+    }
+
+    // Smart auto-routing by key prefix (sk-or- -> OpenRouter, sk- -> TeamSocLo, xai- -> xAI, AIza -> Gemini)
+    if ([_teamSocloApiKey hasPrefix:@"sk-or-"] && _openRouterApiKey.length == 0) {
+        _openRouterApiKey = _teamSocloApiKey;
+        _teamSocloApiKey = @"";
+        if ([_aiProvider isEqualToString:@"teamsoclo"]) _aiProvider = @"openrouter";
+    }
+    if ([_grokApiKey hasPrefix:@"sk-or-"] && _openRouterApiKey.length == 0) {
+        _openRouterApiKey = _grokApiKey;
+        _grokApiKey = @"";
+        if ([_aiProvider isEqualToString:@"grok"]) _aiProvider = @"openrouter";
+    }
+    if ([_geminiApiKey hasPrefix:@"sk-or-"] && _openRouterApiKey.length == 0) {
+        _openRouterApiKey = _geminiApiKey;
+        _geminiApiKey = @"";
+        if ([_aiProvider isEqualToString:@"gemini"]) _aiProvider = @"openrouter";
+    }
+    if ([_grokApiKey hasPrefix:@"sk-"] && ![_grokApiKey hasPrefix:@"sk-or-"]) {
         if (_teamSocloApiKey.length == 0) _teamSocloApiKey = _grokApiKey;
         _grokApiKey = @"";
-        if ([_aiProvider isEqualToString:@"grok"]) {
-            _aiProvider = @"teamsoclo";
-        }
+        if ([_aiProvider isEqualToString:@"grok"]) _aiProvider = @"teamsoclo";
     }
-    if ([_geminiApiKey hasPrefix:@"sk-"]) {
+    if ([_geminiApiKey hasPrefix:@"sk-"] && ![_geminiApiKey hasPrefix:@"sk-or-"]) {
         if (_teamSocloApiKey.length == 0) _teamSocloApiKey = _geminiApiKey;
         _geminiApiKey = @"";
-        if ([_aiProvider isEqualToString:@"gemini"]) {
-            _aiProvider = @"teamsoclo";
-        }
+        if ([_aiProvider isEqualToString:@"gemini"]) _aiProvider = @"teamsoclo";
     }
     if ([_teamSocloApiKey hasPrefix:@"xai-"] && _grokApiKey.length == 0) {
         _grokApiKey = _teamSocloApiKey;
@@ -213,21 +285,41 @@ static NSString *smt_clean_api_key(id val) {
     }
 }
 
+- (NSArray<NSString *> *)apiKeyPoolUnlockedForProvider:(NSString *)prov {
+    if ([prov isEqualToString:@"teamsoclo"]) return smt_parse_key_pool(_teamSocloApiKey);
+    if ([prov isEqualToString:@"openrouter"]) return smt_parse_key_pool(_openRouterApiKey);
+    if ([prov isEqualToString:@"grok"]) return smt_parse_key_pool(_grokApiKey);
+    if ([prov isEqualToString:@"gemini"]) return smt_parse_key_pool(_geminiApiKey);
+    if ([prov isEqualToString:@"custom"]) {
+        NSArray *c = smt_parse_key_pool(_customApiKey);
+        if (c.count > 0) return c;
+        // Local servers like Ollama/LM Studio inside Custom mode don't even require a real key, use placeholder if base URL is local
+        if (_customApiBaseURL.length > 0 &&
+            ([_customApiBaseURL containsString:@"192.168."] ||
+             [_customApiBaseURL containsString:@"10."] ||
+             [_customApiBaseURL containsString:@"172."] ||
+             [_customApiBaseURL containsString:@"localhost"] ||
+             [_customApiBaseURL containsString:@"127.0.0.1"] ||
+             [_customApiBaseURL containsString:@".local"])) {
+            return @[@"local-no-key"];
+        }
+        return @[];
+    }
+    return @[];
+}
+
 - (BOOL)hasActiveAIApiKey {
     @synchronized (self) {
-        return [self activeApiKeyUnlocked].length > 0;
+        if (_preferLocalPC && _localPCBaseURL.length > 0) return YES;
+        return [self apiKeyPoolUnlockedForProvider:(_aiProvider ?: @"teamsoclo")].count > 0;
     }
 }
 
 - (NSString *)activeApiKeyUnlocked {
-    if ([_aiProvider isEqualToString:@"teamsoclo"]) return _teamSocloApiKey ?: @"";
-    if ([_aiProvider isEqualToString:@"grok"]) return _grokApiKey ?: @"";
-    if ([_aiProvider isEqualToString:@"custom"]) {
-        if (_customApiKey.length > 0) return _customApiKey;
-        if (_teamSocloApiKey.length > 0) return _teamSocloApiKey;
-        return _grokApiKey.length > 0 ? _grokApiKey : _geminiApiKey;
-    }
-    return _geminiApiKey ?: @"";
+    NSArray<NSString *> *pool = [self apiKeyPoolUnlockedForProvider:(_aiProvider ?: @"teamsoclo")];
+    if (pool.count == 0) return @"";
+    NSUInteger idx = [_rotationCursorByProvider[_aiProvider ?: @"teamsoclo"] unsignedIntegerValue] % pool.count;
+    return pool[idx];
 }
 
 - (NSString *)activeApiKey {
@@ -236,39 +328,106 @@ static NSString *smt_clean_api_key(id val) {
     }
 }
 
-- (NSString *)activeModelName {
+- (NSArray<NSString *> *)activeApiKeyPool {
     @synchronized (self) {
-        if ([_aiProvider isEqualToString:@"teamsoclo"]) return [(_teamSocloModel.length > 0 ? _teamSocloModel : @"grok-4.7") copy];
-        if ([_aiProvider isEqualToString:@"grok"]) return [(_grokModel.length > 0 ? _grokModel : @"grok-4.20-non-reasoning") copy];
-        if ([_aiProvider isEqualToString:@"custom"]) return [(_customModel.length > 0 ? _customModel : @"grok-4.7") copy];
+        return [[self apiKeyPoolUnlockedForProvider:(_aiProvider ?: @"teamsoclo")] copy];
+    }
+}
+
+- (NSArray<NSString *> *)apiKeyPoolForProvider:(NSString *)provider {
+    @synchronized (self) {
+        return [[self apiKeyPoolUnlockedForProvider:(provider ?: @"teamsoclo")] copy];
+    }
+}
+
+- (NSString *)nextRotatedApiKeyForProvider:(NSString *)provider {
+    NSString *p = provider ?: @"teamsoclo";
+    @synchronized (self) {
+        NSArray<NSString *> *pool = [self apiKeyPoolUnlockedForProvider:p];
+        if (pool.count == 0) return @"";
+        NSUInteger idx = [_rotationCursorByProvider[p] unsignedIntegerValue] % pool.count;
+        return [pool[idx] copy];
+    }
+}
+
+- (void)advanceKeyRotationForProvider:(NSString *)provider {
+    NSString *p = provider ?: @"teamsoclo";
+    @synchronized (self) {
+        NSUInteger cur = [_rotationCursorByProvider[p] unsignedIntegerValue];
+        _rotationCursorByProvider[p] = @(cur + 1);
+    }
+    if (self != [SMTSettingsManager shared]) {
+        [[SMTSettingsManager shared] advanceKeyRotationForProvider:p];
+    }
+}
+
+- (NSString *)modelNameForProvider:(NSString *)provider {
+    @synchronized (self) {
+        NSString *p = provider ?: _aiProvider ?: @"teamsoclo";
+        if ([p isEqualToString:@"teamsoclo"]) return [(_teamSocloModel.length > 0 ? _teamSocloModel : @"grok-4.7") copy];
+        if ([p isEqualToString:@"openrouter"]) return [(_openRouterModel.length > 0 ? _openRouterModel : @"deepseek/deepseek-chat-v3-0324:free") copy];
+        if ([p isEqualToString:@"grok"]) return [(_grokModel.length > 0 ? _grokModel : @"grok-4.20-non-reasoning") copy];
+        if ([p isEqualToString:@"custom"]) return [(_customModel.length > 0 ? _customModel : @"grok-4.7") copy];
         return [(_geminiModel.length > 0 ? _geminiModel : @"gemini-2.5-flash") copy];
     }
 }
 
-- (NSString *)activeOpenAIBaseURL {
+- (NSString *)activeModelName {
+    return [self modelNameForProvider:_aiProvider];
+}
+
+- (NSString *)openAIBaseURLForProvider:(NSString *)provider {
     @synchronized (self) {
-        if ([_aiProvider isEqualToString:@"teamsoclo"]) {
+        NSString *p = provider ?: _aiProvider ?: @"teamsoclo";
+        if ([p isEqualToString:@"teamsoclo"]) {
             return [(_teamSocloBaseURL.length > 0 ? _teamSocloBaseURL : kSMTDefaultTeamSocloBase) copy];
         }
-        if ([_aiProvider isEqualToString:@"grok"]) {
+        if ([p isEqualToString:@"openrouter"]) {
+            return kSMTDefaultOpenRouterBase;
+        }
+        if ([p isEqualToString:@"grok"]) {
             return kSMTDefaultXAIBase;
         }
-        if ([_aiProvider isEqualToString:@"custom"]) {
+        if ([p isEqualToString:@"custom"]) {
             return [(_customApiBaseURL.length > 0 ? _customApiBaseURL : kSMTDefaultTeamSocloBase) copy];
         }
         return @"";
     }
 }
 
+- (NSString *)activeOpenAIBaseURL {
+    return [self openAIBaseURLForProvider:_aiProvider];
+}
+
+- (nullable NSString *)secondaryUncensoredFallbackProviderExcluding:(NSString *)primaryProvider {
+    @synchronized (self) {
+        NSArray<NSString *> *candidates = @[@"openrouter", @"teamsoclo", @"grok", @"custom"];
+        for (NSString *cand in candidates) {
+            if ([cand isEqualToString:primaryProvider]) continue;
+            if ([self apiKeyPoolUnlockedForProvider:cand].count > 0) {
+                return cand;
+            }
+        }
+        return nil;
+    }
+}
+
 - (SMTSettingsManager *)snapshotCopy {
     NSDictionary *snapDict = [self toDictionary];
-    return [SMTSettingsManager temporaryWithDictionary:snapDict];
+    SMTSettingsManager *copy = [SMTSettingsManager temporaryWithDictionary:snapDict];
+    @synchronized (self) {
+        for (NSString *k in _rotationCursorByProvider) {
+            copy->_rotationCursorByProvider[k] = _rotationCursorByProvider[k];
+        }
+    }
+    return copy;
 }
 
 - (void)updateActiveModelThreadSafe:(NSString *)fallbackModel forProvider:(NSString *)provider {
     if (fallbackModel.length == 0) return;
     @synchronized (self) {
         if ([provider isEqualToString:@"teamsoclo"]) _teamSocloModel = [fallbackModel copy];
+        else if ([provider isEqualToString:@"openrouter"]) _openRouterModel = [fallbackModel copy];
         else if ([provider isEqualToString:@"grok"]) _grokModel = [fallbackModel copy];
         else if ([provider isEqualToString:@"custom"]) _customModel = [fallbackModel copy];
         if (_defaults) {
@@ -290,6 +449,8 @@ static NSString *smt_clean_api_key(id val) {
         @"teamSocloBaseURL": _teamSocloBaseURL ?: kSMTDefaultTeamSocloBase,
         @"teamSocloApiKey": _teamSocloApiKey ?: @"",
         @"teamSocloModel": _teamSocloModel ?: @"grok-4.7",
+        @"openRouterApiKey": _openRouterApiKey ?: @"",
+        @"openRouterModel": _openRouterModel ?: @"deepseek/deepseek-chat-v3-0324:free",
         @"grokApiKey": _grokApiKey ?: @"",
         @"grokModel": _grokModel ?: @"grok-4.20-non-reasoning",
         @"geminiApiKey": _geminiApiKey ?: @"",
@@ -297,6 +458,10 @@ static NSString *smt_clean_api_key(id val) {
         @"customApiBaseURL": _customApiBaseURL ?: @"",
         @"customApiKey": _customApiKey ?: @"",
         @"customModel": _customModel ?: @"gpt-4o-mini",
+        @"preferLocalPC": @(_preferLocalPC),
+        @"localPCBaseURL": _localPCBaseURL ?: kSMTDefaultLocalPCBase,
+        @"localPCModel": _localPCModel ?: @"auto",
+        @"localPCMacAddress": _localPCMacAddress ?: @"",
         @"sourceLanguage": _sourceLanguage ?: @"auto",
         @"uppercaseComicText": @(_uppercaseComicText),
         @"fontScale": @(_fontScale),
@@ -333,9 +498,9 @@ static NSString *smt_clean_api_key(id val) {
     self = [super init];
     if (self) {
         _memCache = [[NSCache alloc] init];
-        _memCache.countLimit = 45;
+        _memCache.countLimit = 50;
         _ioQueue = dispatch_queue_create("com.sneaky29.smt.cache", DISPATCH_QUEUE_SERIAL);
-        _diskDir = [NSTemporaryDirectory() stringByAppendingPathComponent:@"SMTTranslatedPanelsV4"];
+        _diskDir = [NSTemporaryDirectory() stringByAppendingPathComponent:@"SMTTranslatedPanelsV5"];
         [[NSFileManager defaultManager] createDirectoryAtPath:_diskDir
                                   withIntermediateDirectories:YES
                                                    attributes:nil
@@ -366,8 +531,11 @@ static NSString *smt_clean_api_key(id val) {
     }
     NSString *provider = (effectiveMode == SMTEngineModeFreeGoogle) ? @"free" : (settings.aiProvider ?: @"teamsoclo");
     NSString *model = (effectiveMode == SMTEngineModeFreeGoogle) ? @"gtx" : [settings activeModelName];
+    if (effectiveMode != SMTEngineModeFreeGoogle && settings.preferLocalPC) {
+        provider = [provider stringByAppendingString:@"+localpc"];
+    }
     NSString *ctxFp = (effectiveMode == SMTEngineModeFreeGoogle) ? @"none" : (contextFingerprint ?: @"default");
-    NSString *raw = [NSString stringWithFormat:@"v4|c=%@|ch=%@|img=%@|ctx=%@|m=%ld|prov=%@|model=%@|lang=%@|uc=%d|fs=%.2f|sfx=%d",
+    NSString *raw = [NSString stringWithFormat:@"v5|c=%@|ch=%@|img=%@|ctx=%@|m=%ld|prov=%@|model=%@|lang=%@|uc=%d|fs=%.2f|sfx=%d",
                      comicId ?: @"",
                      chapterId ?: @"",
                      imageID ?: @"",

@@ -4,7 +4,7 @@
 NS_ASSUME_NONNULL_BEGIN
 
 typedef NS_ENUM(NSInteger, SMTEngineMode) {
-    SMTEngineModeHybridAI = 0,       // Apple Vision OCR + AI (TeamSocLo Grok / xAI Grok / Gemini / Custom)
+    SMTEngineModeHybridAI = 0,       // Apple Vision OCR + AI (Local PC / TeamSocLo / OpenRouter / Gemini / xAI / Custom)
     SMTEngineModeFullAIVision = 1,   // Full Multimodal AI Vision 2D bbox + OCR + translation
     SMTEngineModeFreeGoogle = 2      // Apple Vision OCR + Batched Multi-Endpoint Google Translate (no key)
 };
@@ -22,19 +22,23 @@ typedef NS_ENUM(NSInteger, SMTEngineMode) {
 + (instancetype)temporaryWithDictionary:(NSDictionary *)dict;
 
 @property (nonatomic, assign) SMTEngineMode engineMode;
-/// "teamsoclo", "grok", "gemini", or "custom"
+/// "teamsoclo", "openrouter", "gemini", "grok", or "custom"
 @property (nonatomic, copy) NSString *aiProvider;
 
 /// TeamSocLo Grok API (https://gpt.teamsoclo.site/v1 — models: grok-4.7, grok-4.6, grok-4.5)
 @property (nonatomic, copy) NSString *teamSocloBaseURL;
-@property (nonatomic, copy) NSString *teamSocloApiKey;
+@property (nonatomic, copy) NSString *teamSocloApiKey;   // Supports single key or newline/comma-separated keys!
 @property (nonatomic, copy) NSString *teamSocloModel;
+
+/// OpenRouter API (https://openrouter.ai/api/v1 — Free & Uncensored 18+ models, key: sk-or-v1-...)
+@property (nonatomic, copy) NSString *openRouterApiKey;  // Supports multiple sk-or-... keys for free quota rotation!
+@property (nonatomic, copy) NSString *openRouterModel;
 
 /// Official xAI Grok API (https://api.x.ai/v1 — key: xai-...)
 @property (nonatomic, copy) NSString *grokApiKey;
 @property (nonatomic, copy) NSString *grokModel;
 
-/// Google Gemini API (key: AIza...)
+/// Google Gemini API (key: AIza... — supports multiple keys separated by newline/comma!)
 @property (nonatomic, copy) NSString *geminiApiKey;
 @property (nonatomic, copy) NSString *geminiModel;
 
@@ -43,17 +47,31 @@ typedef NS_ENUM(NSInteger, SMTEngineMode) {
 @property (nonatomic, copy) NSString *customApiKey;
 @property (nonatomic, copy) NSString *customModel;
 
-@property (nonatomic, copy) NSString *sourceLanguage;   // "auto", "ko", "ja", "zh", "en"
+/// Hybrid Option 3 + Option 2: Auto-prefer Local PC Wi-Fi (Ollama / LM Studio on RTX 3060 Ti) when awake,
+/// seamlessly falling back to Cloud AI (Option 2) when PC is asleep/off!
+@property (nonatomic, assign) BOOL preferLocalPC;
+@property (nonatomic, copy) NSString *localPCBaseURL;    // e.g. http://192.168.1.100:11434/v1
+@property (nonatomic, copy) NSString *localPCModel;      // e.g. "auto" or "gemma3:12b"
+@property (nonatomic, copy) NSString *localPCMacAddress; // Optional MAC for 1-tap Wake-on-LAN from Safari
+
+@property (nonatomic, copy) NSString *sourceLanguage;    // "auto", "ko", "ja", "zh", "en"
 @property (nonatomic, assign) BOOL uppercaseComicText;
-@property (nonatomic, assign) CGFloat fontScale;        // 0.8 - 1.35, default 1.0
+@property (nonatomic, assign) CGFloat fontScale;         // 0.8 - 1.35, default 1.0
 @property (nonatomic, assign) BOOL autoTranslateOnScroll;
 @property (nonatomic, assign) BOOL skipOutsideBubbleSFX;
 @property (nonatomic, assign) BOOL autoLearnStoryContext;
 
 - (BOOL)hasActiveAIApiKey;
 - (NSString *)activeApiKey;
+- (NSArray<NSString *> *)activeApiKeyPool;
+- (NSArray<NSString *> *)apiKeyPoolForProvider:(NSString *)provider;
+- (NSString *)nextRotatedApiKeyForProvider:(NSString *)provider;
+- (void)advanceKeyRotationForProvider:(NSString *)provider;
 - (NSString *)activeModelName;
+- (NSString *)modelNameForProvider:(NSString *)provider;
 - (NSString *)activeOpenAIBaseURL;
+- (NSString *)openAIBaseURLForProvider:(NSString *)provider;
+- (nullable NSString *)secondaryUncensoredFallbackProviderExcluding:(NSString *)primaryProvider;
 - (SMTSettingsManager *)snapshotCopy;
 - (void)updateActiveModelThreadSafe:(NSString *)fallbackModel forProvider:(NSString *)provider;
 - (NSDictionary *)toDictionary;

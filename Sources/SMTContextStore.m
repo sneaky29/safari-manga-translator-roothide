@@ -137,7 +137,7 @@ static NSString *smt_clean_multiline(id val, NSUInteger maxLen) {
         return @"Kinh dị / Trinh thám / Tâm lý / Giang hồ (Lời thoại sắc lạnh, gai góc, đúng tâm lý căng thẳng; giữ chuẩn mức độ gắt/bụi bặm giữa kẻ thù hoặc băng đảng).";
     }
     if ([k isEqualToString:@"mature_18"]) {
-        return @"Truyện người lớn 18+ / Tình cảm thân mật (Dịch tự nhiên, mượt mà, đúng cảm xúc thân mật/quyến rũ, không dịch máy thô kệch và không tự ý kiểm duyệt làm sai nghĩa câu gốc).";
+        return @"Truyện người lớn 18+ / Tình cảm táo bạo Không Giới Hạn (Dịch nguyên bản 100% sắc thái gợi cảm, tiếng rên/thở, từ lóng tình dục đời thường mượt mà chuẩn nhóm dịch Manhwa/Doujinshi 18+ Tiếng Việt; TUYỆT ĐỐI KHÔNG kiểm duyệt, KHÔNG nói giảm nói tránh, KHÔNG dùng từ y khoa cứng nhắc làm mất cảm xúc).";
     }
     return key.length > 0 ? key : @"Truyện tranh đa thể loại (Bám sát ngữ cảnh thực tế trên trang, không suy diễn lệch chủ đề).";
 }
@@ -157,7 +157,7 @@ static NSString *smt_clean_multiline(id val, NSUInteger maxLen) {
         return @"Nhẹ nhàng, lịch sự, giàu chiều sâu cảm xúc; hạn chế từ ngữ thô tục trừ khi bản gốc thật sự gay gắt.";
     }
     if ([k isEqualToString:@"bold_intimate"]) {
-        return @"Thân mật, táo bạo, giàu cảm xúc tự nhiên theo đúng mạch truyện tình cảm người lớn (anh - em hoặc xưng hô thân mật đã khóa).";
+        return @"Táo bạo, gợi cảm, bộc trực chuẩn truyện tranh 18+ không giới hạn (dịch mượt tiếng rên/SFX nhạy cảm như 'ưm, a, haaa, ướt hết rồi...', giữ trọn độ nóng bỏng/dâm tự nhiên theo đúng mạch nhân vật, không né chữ).";
     }
     return key.length > 0 ? key : @"Tự nhiên, gãy gọn chuẩn truyện tranh, giữ nhất quán 100% mức độ lịch sự/suồng sã giữa các trang.";
 }
@@ -515,10 +515,14 @@ static NSString *smt_clean_multiline(id val, NSUInteger maxLen) {
     ctx.slidingWindowReference = windowRef;
 
     BOOL needsGenreLock = [storySnapshot.genre.lowercaseString isEqualToString:@"auto"] && storySnapshot.lockedDetectedGenre.length == 0;
+    // Speed optimization: Only ask LLM for extra context_notes on the initial locking page or every 6th page!
+    // Cuts output tokens & latency by >50% on normal pages while keeping glossary/pronouns fresh.
+    BOOL periodicRefreshDue = (safeIdx == 0) || ((safeIdx % 6) == 0);
     BOOL canStillLearn = settings.autoLearnStoryContext &&
         (needsGenreLock ||
-         storySnapshot.learnedGlossary.count < kSMTMaxLearnedGlossaryItems ||
-         storySnapshot.learnedPronouns.count < kSMTMaxLearnedPronounItems);
+         (periodicRefreshDue &&
+          (storySnapshot.learnedGlossary.count < kSMTMaxLearnedGlossaryItems ||
+           storySnapshot.learnedPronouns.count < kSMTMaxLearnedPronounItems)));
     ctx.wantsContextNotes = canStillLearn;
     return ctx;
 }

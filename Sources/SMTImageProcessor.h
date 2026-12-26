@@ -17,10 +17,15 @@ NS_ASSUME_NONNULL_BEGIN
                                     ontoImage:(UIImage *)image
                                      settings:(SMTSettingsManager *)settings;
 
-/// Full end-to-end pipeline for a single image (checks cache -> download -> OCR/Vision -> translate -> inpaint & typeset -> cache)
+/// Full end-to-end pipeline for a single image
 - (void)processMangaImageWithParams:(NSDictionary *)params
                             cookies:(nullable NSArray<NSHTTPCookie *> *)cookies
                          completion:(void (^)(NSDictionary *result))completion;
+
+/// Turbo Multi-Page Batch Pipeline: parallel download & A12Z Vision OCR -> 1 unified AI batch request -> parallel C inpaint & typeset!
+- (void)processMangaImageBatchWithParams:(NSDictionary *)params
+                                 cookies:(nullable NSArray<NSHTTPCookie *> *)cookies
+                              completion:(void (^)(NSDictionary *result))completion;
 
 @end
 
