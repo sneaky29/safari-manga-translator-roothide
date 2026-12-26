@@ -10,6 +10,7 @@ static NSString * const kSMTDefaultXAIBase       = @"https://api.x.ai/v1";
 - (instancetype)init {
     self = [super init];
     if (self) {
+        _bubbleId = @"";
         _lineRects = [NSMutableArray array];
         _sourceText = @"";
         _translatedText = @"";
@@ -20,6 +21,11 @@ static NSString * const kSMTDefaultXAIBase       = @"https://api.x.ai/v1";
 @end
 
 static NSString * const kSMTPrefsSuiteKey = @"com.sneaky29.safarimangatranslator.prefs";
+
+@interface SMTSettingsManager ()
+- (NSString *)activeApiKeyUnlocked;
+- (NSDictionary *)toDictionaryUnlocked;
+@end
 
 @implementation SMTSettingsManager {
     NSUserDefaults *_defaults;
@@ -62,6 +68,7 @@ static NSString * const kSMTPrefsSuiteKey = @"com.sneaky29.safarimangatranslator
         _fontScale = 1.0;
         _autoTranslateOnScroll = NO;
         _skipOutsideBubbleSFX = NO;
+        _autoLearnStoryContext = YES;
 
         _defaults = useStorage ? [NSUserDefaults standardUserDefaults] : nil;
         NSDictionary *saved = _defaults ? [_defaults dictionaryForKey:kSMTPrefsSuiteKey] : nil;
@@ -81,7 +88,6 @@ static NSString *smt_trim_str(id val) {
 static NSString *smt_clean_api_key(id val) {
     NSString *s = smt_trim_str(val);
     if (s.length == 0) return @"";
-    // Remove invisible zero-width spaces often copied from Telegram / web pages
     NSArray<NSString *> *invis = @[@"\u200B", @"\u200C", @"\u200D", @"\uFEFF", @"\"", @"'"];
     for (NSString *ch in invis) {
         s = [s stringByReplacingOccurrencesOfString:ch withString:@""];
@@ -141,8 +147,7 @@ static NSString *smt_clean_api_key(id val) {
         _customModel = m.length > 0 ? m : @"gpt-4o-mini";
     }
 
-    // Smart auto-migration & prefix routing:
-    // 1. If user pasted an sk-... key into Grok (xAI) or Gemini earlier, auto-route to TeamSocLo (gpt.teamsoclo.site/v1)!
+    // Smart auto-migration & prefix routing
     if ([_grokApiKey hasPrefix:@"sk-"]) {
         if (_teamSocloApiKey.length == 0) _teamSocloApiKey = _grokApiKey;
         _grokApiKey = @"";
@@ -157,7 +162,6 @@ static NSString *smt_clean_api_key(id val) {
             _aiProvider = @"teamsoclo";
         }
     }
-    // 2. If user pasted an official xai-... key into TeamSocLo or Gemini, route to xAI Grok
     if ([_teamSocloApiKey hasPrefix:@"xai-"] && _grokApiKey.length == 0) {
         _grokApiKey = _teamSocloApiKey;
         _teamSocloApiKey = @"";
@@ -168,7 +172,6 @@ static NSString *smt_clean_api_key(id val) {
         _geminiApiKey = @"";
         _aiProvider = @"grok";
     }
-    // 3. If user pasted an AIza... Gemini key into TeamSocLo or Grok, route to Gemini
     if ([_teamSocloApiKey hasPrefix:@"AIza"] && _geminiApiKey.length == 0) {
         _geminiApiKey = _teamSocloApiKey;
         _teamSocloApiKey = @"";
@@ -179,7 +182,6 @@ static NSString *smt_clean_api_key(id val) {
         _grokApiKey = @"";
         _aiProvider = @"gemini";
     }
-    // Fix invalid xAI-only model name if accidentally selected on TeamSocLo
     if ([_teamSocloModel containsString:@"4.20"] || [_teamSocloModel isEqualToString:@"latest"]) {
         _teamSocloModel = @"grok-4.7";
     }
@@ -202,17 +204,22 @@ static NSString *smt_clean_api_key(id val) {
     if (dict[@"skipOutsideBubbleSFX"] != nil) {
         _skipOutsideBubbleSFX = [dict[@"skipOutsideBubbleSFX"] boolValue];
     }
+    if (dict[@"autoLearnStoryContext"] != nil) {
+        _autoLearnStoryContext = [dict[@"autoLearnStoryContext"] boolValue];
+    }
 
     if (persist && _defaults) {
-        [_defaults setObject:[self toDictionary] forKey:kSMTPrefsSuiteKey];
+        [_defaults setObject:[self toDictionaryUnlocked] forKey:kSMTPrefsSuiteKey];
     }
 }
 
 - (BOOL)hasActiveAIApiKey {
-    return [self activeApiKey].length > 0;
+    @synchronized (self) {
+        return [self activeApiKeyUnlocked].length > 0;
+    }
 }
 
-- (NSString *)activeApiKey {
+- (NSString *)activeApiKeyUnlocked {
     if ([_aiProvider isEqualToString:@"teamsoclo"]) return _teamSocloApiKey ?: @"";
     if ([_aiProvider isEqualToString:@"grok"]) return _grokApiKey ?: @"";
     if ([_aiProvider isEqualToString:@"custom"]) {
@@ -223,24 +230,51 @@ static NSString *smt_clean_api_key(id val) {
     return _geminiApiKey ?: @"";
 }
 
+- (NSString *)activeApiKey {
+    @synchronized (self) {
+        return [[self activeApiKeyUnlocked] copy];
+    }
+}
+
 - (NSString *)activeModelName {
-    if ([_aiProvider isEqualToString:@"teamsoclo"]) return _teamSocloModel.length > 0 ? _teamSocloModel : @"grok-4.7";
-    if ([_aiProvider isEqualToString:@"grok"]) return _grokModel.length > 0 ? _grokModel : @"grok-4.20-non-reasoning";
-    if ([_aiProvider isEqualToString:@"custom"]) return _customModel.length > 0 ? _customModel : @"grok-4.7";
-    return _geminiModel.length > 0 ? _geminiModel : @"gemini-2.5-flash";
+    @synchronized (self) {
+        if ([_aiProvider isEqualToString:@"teamsoclo"]) return [(_teamSocloModel.length > 0 ? _teamSocloModel : @"grok-4.7") copy];
+        if ([_aiProvider isEqualToString:@"grok"]) return [(_grokModel.length > 0 ? _grokModel : @"grok-4.20-non-reasoning") copy];
+        if ([_aiProvider isEqualToString:@"custom"]) return [(_customModel.length > 0 ? _customModel : @"grok-4.7") copy];
+        return [(_geminiModel.length > 0 ? _geminiModel : @"gemini-2.5-flash") copy];
+    }
 }
 
 - (NSString *)activeOpenAIBaseURL {
-    if ([_aiProvider isEqualToString:@"teamsoclo"]) {
-        return _teamSocloBaseURL.length > 0 ? _teamSocloBaseURL : kSMTDefaultTeamSocloBase;
+    @synchronized (self) {
+        if ([_aiProvider isEqualToString:@"teamsoclo"]) {
+            return [(_teamSocloBaseURL.length > 0 ? _teamSocloBaseURL : kSMTDefaultTeamSocloBase) copy];
+        }
+        if ([_aiProvider isEqualToString:@"grok"]) {
+            return kSMTDefaultXAIBase;
+        }
+        if ([_aiProvider isEqualToString:@"custom"]) {
+            return [(_customApiBaseURL.length > 0 ? _customApiBaseURL : kSMTDefaultTeamSocloBase) copy];
+        }
+        return @"";
     }
-    if ([_aiProvider isEqualToString:@"grok"]) {
-        return kSMTDefaultXAIBase;
+}
+
+- (SMTSettingsManager *)snapshotCopy {
+    NSDictionary *snapDict = [self toDictionary];
+    return [SMTSettingsManager temporaryWithDictionary:snapDict];
+}
+
+- (void)updateActiveModelThreadSafe:(NSString *)fallbackModel forProvider:(NSString *)provider {
+    if (fallbackModel.length == 0) return;
+    @synchronized (self) {
+        if ([provider isEqualToString:@"teamsoclo"]) _teamSocloModel = [fallbackModel copy];
+        else if ([provider isEqualToString:@"grok"]) _grokModel = [fallbackModel copy];
+        else if ([provider isEqualToString:@"custom"]) _customModel = [fallbackModel copy];
+        if (_defaults) {
+            [_defaults setObject:[self toDictionaryUnlocked] forKey:kSMTPrefsSuiteKey];
+        }
     }
-    if ([_aiProvider isEqualToString:@"custom"]) {
-        return _customApiBaseURL.length > 0 ? _customApiBaseURL : kSMTDefaultTeamSocloBase;
-    }
-    return @"";
 }
 
 - (void)updateFromDictionary:(NSDictionary *)dict {
@@ -249,27 +283,32 @@ static NSString *smt_clean_api_key(id val) {
     }
 }
 
+- (NSDictionary *)toDictionaryUnlocked {
+    return @{
+        @"engineMode": @(_engineMode),
+        @"aiProvider": _aiProvider ?: @"teamsoclo",
+        @"teamSocloBaseURL": _teamSocloBaseURL ?: kSMTDefaultTeamSocloBase,
+        @"teamSocloApiKey": _teamSocloApiKey ?: @"",
+        @"teamSocloModel": _teamSocloModel ?: @"grok-4.7",
+        @"grokApiKey": _grokApiKey ?: @"",
+        @"grokModel": _grokModel ?: @"grok-4.20-non-reasoning",
+        @"geminiApiKey": _geminiApiKey ?: @"",
+        @"geminiModel": _geminiModel ?: @"gemini-2.5-flash",
+        @"customApiBaseURL": _customApiBaseURL ?: @"",
+        @"customApiKey": _customApiKey ?: @"",
+        @"customModel": _customModel ?: @"gpt-4o-mini",
+        @"sourceLanguage": _sourceLanguage ?: @"auto",
+        @"uppercaseComicText": @(_uppercaseComicText),
+        @"fontScale": @(_fontScale),
+        @"autoTranslateOnScroll": @(_autoTranslateOnScroll),
+        @"skipOutsideBubbleSFX": @(_skipOutsideBubbleSFX),
+        @"autoLearnStoryContext": @(_autoLearnStoryContext)
+    };
+}
+
 - (NSDictionary *)toDictionary {
     @synchronized (self) {
-        return @{
-            @"engineMode": @(_engineMode),
-            @"aiProvider": _aiProvider ?: @"teamsoclo",
-            @"teamSocloBaseURL": _teamSocloBaseURL ?: kSMTDefaultTeamSocloBase,
-            @"teamSocloApiKey": _teamSocloApiKey ?: @"",
-            @"teamSocloModel": _teamSocloModel ?: @"grok-4.7",
-            @"grokApiKey": _grokApiKey ?: @"",
-            @"grokModel": _grokModel ?: @"grok-4.20-non-reasoning",
-            @"geminiApiKey": _geminiApiKey ?: @"",
-            @"geminiModel": _geminiModel ?: @"gemini-2.5-flash",
-            @"customApiBaseURL": _customApiBaseURL ?: @"",
-            @"customApiKey": _customApiKey ?: @"",
-            @"customModel": _customModel ?: @"gpt-4o-mini",
-            @"sourceLanguage": _sourceLanguage ?: @"auto",
-            @"uppercaseComicText": @(_uppercaseComicText),
-            @"fontScale": @(_fontScale),
-            @"autoTranslateOnScroll": @(_autoTranslateOnScroll),
-            @"skipOutsideBubbleSFX": @(_skipOutsideBubbleSFX)
-        };
+        return [self toDictionaryUnlocked];
     }
 }
 
@@ -296,7 +335,7 @@ static NSString *smt_clean_api_key(id val) {
         _memCache = [[NSCache alloc] init];
         _memCache.countLimit = 45;
         _ioQueue = dispatch_queue_create("com.sneaky29.smt.cache", DISPATCH_QUEUE_SERIAL);
-        _diskDir = [NSTemporaryDirectory() stringByAppendingPathComponent:@"SMTTranslatedPanelsV3"];
+        _diskDir = [NSTemporaryDirectory() stringByAppendingPathComponent:@"SMTTranslatedPanelsV4"];
         [[NSFileManager defaultManager] createDirectoryAtPath:_diskDir
                                   withIntermediateDirectories:YES
                                                    attributes:nil
@@ -306,25 +345,33 @@ static NSString *smt_clean_api_key(id val) {
 }
 
 + (NSString *)sha256:(NSString *)input {
-    NSData *data = [input dataUsingEncoding:NSUTF8StringEncoding];
+    NSData *data = [(input ?: @"") dataUsingEncoding:NSUTF8StringEncoding];
     uint8_t digest[CC_SHA256_DIGEST_LENGTH];
     CC_SHA256(data.bytes, (CC_LONG)data.length, digest);
     NSMutableString *out = [NSMutableString stringWithCapacity:CC_SHA256_DIGEST_LENGTH * 2];
-    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH * 2 / 2; i++) {
+    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) {
         [out appendFormat:@"%02x", digest[i]];
     }
     return out;
 }
 
-+ (NSString *)cacheKeyForImageID:(NSString *)imageID settings:(SMTSettingsManager *)settings {
++ (NSString *)cacheKeyForImageID:(NSString *)imageID
+                         comicId:(nullable NSString *)comicId
+                       chapterId:(nullable NSString *)chapterId
+              contextFingerprint:(nullable NSString *)contextFingerprint
+                        settings:(SMTSettingsManager *)settings {
     SMTEngineMode effectiveMode = settings.engineMode;
     if (![settings hasActiveAIApiKey]) {
         effectiveMode = SMTEngineModeFreeGoogle;
     }
     NSString *provider = (effectiveMode == SMTEngineModeFreeGoogle) ? @"free" : (settings.aiProvider ?: @"teamsoclo");
     NSString *model = (effectiveMode == SMTEngineModeFreeGoogle) ? @"gtx" : [settings activeModelName];
-    NSString *raw = [NSString stringWithFormat:@"v3|%@|m=%ld|prov=%@|model=%@|lang=%@|uc=%d|fs=%.2f|sfx=%d",
+    NSString *ctxFp = (effectiveMode == SMTEngineModeFreeGoogle) ? @"none" : (contextFingerprint ?: @"default");
+    NSString *raw = [NSString stringWithFormat:@"v4|c=%@|ch=%@|img=%@|ctx=%@|m=%ld|prov=%@|model=%@|lang=%@|uc=%d|fs=%.2f|sfx=%d",
+                     comicId ?: @"",
+                     chapterId ?: @"",
                      imageID ?: @"",
+                     ctxFp,
                      (long)effectiveMode,
                      provider,
                      model,

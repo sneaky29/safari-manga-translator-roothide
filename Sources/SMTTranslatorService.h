@@ -2,6 +2,7 @@
 #import <UIKit/UIKit.h>
 #import <WebKit/WebKit.h>
 #import "SMTModels.h"
+#import "SMTContextStore.h"
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -17,13 +18,15 @@ NS_ASSUME_NONNULL_BEGIN
                   cookies:(nullable NSArray<NSHTTPCookie *> *)cookies
                completion:(void (^)(UIImage * _Nullable image, NSString * _Nullable error))completion;
 
-/// Translates pre-OCR'd text blocks in-place using Grok (xAI), Gemini, Custom OpenAI API, or Free Google
+/// Translates pre-OCR'd text blocks using pinned Story Context, 1-2 page Sliding Window, and strict (page_id, bubble_id) JSON validation
 - (void)translateBlocks:(NSArray<SMTTextBlock *> *)blocks
+            pageContext:(SMTPageTranslationContext *)pageCtx
                settings:(SMTSettingsManager *)settings
              completion:(void (^)(BOOL success, NSString * _Nullable error))completion;
 
-/// Full Multimodal AI Vision (Grok Vision / Gemini Vision / Custom Vision): detects 2D boxes + translates to Vietnamese
+/// Full Multimodal AI Vision: sequential top-to-bottom tile translation with pinned Story Context & strict page_id verification
 - (void)detectAndTranslateImageWithAIVision:(UIImage *)image
+                                pageContext:(SMTPageTranslationContext *)pageCtx
                                    settings:(SMTSettingsManager *)settings
                                  completion:(void (^)(NSArray<SMTTextBlock *> * _Nullable blocks, NSString * _Nullable error))completion;
 

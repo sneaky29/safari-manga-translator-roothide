@@ -10,6 +10,7 @@ typedef NS_ENUM(NSInteger, SMTEngineMode) {
 };
 
 @interface SMTTextBlock : NSObject
+@property (nonatomic, copy) NSString *bubbleId;
 @property (nonatomic, assign) CGRect unionRect;
 @property (nonatomic, strong) NSMutableArray<NSValue *> *lineRects;
 @property (nonatomic, copy) NSString *sourceText;
@@ -47,11 +48,14 @@ typedef NS_ENUM(NSInteger, SMTEngineMode) {
 @property (nonatomic, assign) CGFloat fontScale;        // 0.8 - 1.35, default 1.0
 @property (nonatomic, assign) BOOL autoTranslateOnScroll;
 @property (nonatomic, assign) BOOL skipOutsideBubbleSFX;
+@property (nonatomic, assign) BOOL autoLearnStoryContext;
 
 - (BOOL)hasActiveAIApiKey;
 - (NSString *)activeApiKey;
 - (NSString *)activeModelName;
 - (NSString *)activeOpenAIBaseURL;
+- (SMTSettingsManager *)snapshotCopy;
+- (void)updateActiveModelThreadSafe:(NSString *)fallbackModel forProvider:(NSString *)provider;
 - (NSDictionary *)toDictionary;
 - (void)updateFromDictionary:(NSDictionary *)dict;
 @end
@@ -59,11 +63,16 @@ typedef NS_ENUM(NSInteger, SMTEngineMode) {
 @interface SMTImageCache : NSObject
 + (instancetype)shared;
 
++ (NSString *)sha256:(NSString *)input;
 - (nullable NSString *)cachedDataURLForKey:(NSString *)cacheKey;
 - (void)storeDataURL:(NSString *)dataURL forKey:(NSString *)cacheKey;
 - (void)clearCache;
 - (NSUInteger)diskCacheCount;
-+ (NSString *)cacheKeyForImageID:(NSString *)imageID settings:(SMTSettingsManager *)settings;
++ (NSString *)cacheKeyForImageID:(NSString *)imageID
+                         comicId:(nullable NSString *)comicId
+                       chapterId:(nullable NSString *)chapterId
+              contextFingerprint:(nullable NSString *)contextFingerprint
+                        settings:(SMTSettingsManager *)settings;
 @end
 
 NS_ASSUME_NONNULL_END

@@ -7,7 +7,7 @@ include $(THEOS)/makefiles/common.mk
 
 TWEAK_NAME = SafariMangaTranslator
 
-SafariMangaTranslator_FILES = Tweak.x Sources/SMTInpaint.c Sources/SMTModels.m Sources/SMTTranslatorService.m Sources/SMTImageProcessor.m
+SafariMangaTranslator_FILES = Tweak.x Sources/SMTInpaint.c Sources/SMTModels.m Sources/SMTContextStore.m Sources/SMTTranslatorService.m Sources/SMTImageProcessor.m
 SafariMangaTranslator_CFLAGS = -ISources -O2 -Wno-deprecated-declarations -DDISABLE_ROOTLESS_COMPAT_WARNING
 SafariMangaTranslator_OBJCFLAGS = -fobjc-arc
 SafariMangaTranslator_FRAMEWORKS = UIKit Foundation CoreGraphics CoreText ImageIO Vision WebKit

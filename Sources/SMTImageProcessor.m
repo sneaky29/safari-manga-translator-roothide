@@ -1,5 +1,6 @@
 #import "SMTImageProcessor.h"
 #import "SMTTranslatorService.h"
+#import "SMTContextStore.h"
 #import "SMTInpaint.h"
 #import "SMTComicFontData.h"
 #import <Vision/Vision.h>
@@ -421,6 +422,42 @@ static BOOL smt_has_bubble_wall_between(const uint8_t *rgba, int imgW, int imgH,
         clusters[i].sourceText = [parts componentsJoinedByString:@" "];
     }
 
+    // Detect Japanese RTL (Right-to-Left) vs Manhwa/Manhua/Comic LTR reading order for speech bubbles
+    BOOL isJapaneseRTL = [settings.sourceLanguage isEqualToString:@"ja"];
+    if ([settings.sourceLanguage isEqualToString:@"auto"]) {
+        NSUInteger kanaCount = 0;
+        NSUInteger hangulCount = 0;
+        for (SMTTextBlock *blk in clusters) {
+            NSString *txt = blk.sourceText;
+            for (NSUInteger ci = 0; ci < txt.length; ci++) {
+                unichar ch = [txt characterAtIndex:ci];
+                if ((ch >= 0x3040 && ch <= 0x309F) || (ch >= 0x30A0 && ch <= 0x30FF)) {
+                    kanaCount++;
+                } else if ((ch >= 0xAC00 && ch <= 0xD7AF) || (ch >= 0x3130 && ch <= 0x318F)) {
+                    hangulCount++;
+                }
+            }
+        }
+        if (kanaCount >= 2 && hangulCount == 0) {
+            isJapaneseRTL = YES;
+        }
+    }
+
+    [clusters sortUsingComparator:^NSComparisonResult(SMTTextBlock *a, SMTTextBlock *b) {
+        CGRect ra = a.unionRect;
+        CGRect rb = b.unionRect;
+        CGFloat minH = MIN(ra.size.height, rb.size.height);
+        CGFloat overlapY = MIN(CGRectGetMaxY(ra), CGRectGetMaxY(rb)) - MAX(CGRectGetMinY(ra), CGRectGetMinY(rb));
+        BOOL sameReadingBand = (overlapY >= minH * 0.25) || (fabs(CGRectGetMidY(ra) - CGRectGetMidY(rb)) <= MAX(28.0, minH * 0.72));
+        if (sameReadingBand) {
+            if (isJapaneseRTL) {
+                return CGRectGetMidX(ra) > CGRectGetMidX(rb) ? NSOrderedAscending : NSOrderedDescending;
+            }
+            return CGRectGetMidX(ra) < CGRectGetMidX(rb) ? NSOrderedAscending : NSOrderedDescending;
+        }
+        return CGRectGetMinY(ra) < CGRectGetMinY(rb) ? NSOrderedAscending : NSOrderedDescending;
+    }];
+
     return clusters;
 }
 
@@ -792,16 +829,54 @@ static void smt_sort3_int(int *a) {
     NSString *base64Data = [params[@"imageBase64"] isKindOfClass:[NSString class]] ? params[@"imageBase64"] : nil;
     NSString *pageURL = [params[@"pageUrl"] isKindOfClass:[NSString class]] ? params[@"pageUrl"] : nil;
     NSString *userAgent = [params[@"userAgent"] isKindOfClass:[NSString class]] ? params[@"userAgent"] : nil;
+    NSString *rawComicId = [params[@"comicId"] isKindOfClass:[NSString class]] ? params[@"comicId"] : nil;
+    NSString *comicTitle = [params[@"comicTitle"] isKindOfClass:[NSString class]] ? params[@"comicTitle"] : nil;
+    NSString *rawChapterId = [params[@"chapterId"] isKindOfClass:[NSString class]] ? params[@"chapterId"] : nil;
+    NSInteger pageIndex = [params[@"pageIndex"] respondsToSelector:@selector(integerValue)] ? [params[@"pageIndex"] integerValue] : 0;
+    NSString *explicitPageId = [params[@"pageId"] isKindOfClass:[NSString class]] ? params[@"pageId"] : nil;
     BOOL skipCache = [params[@"forceRefresh"] boolValue];
 
-    SMTSettingsManager *settings = [SMTSettingsManager shared];
-    NSString *imageID = imageURL.length > 0 ? imageURL : (base64Data.length > 128 ? [base64Data substringToIndex:128] : @"inline");
-    NSString *cacheKey = [SMTImageCache cacheKeyForImageID:imageID settings:settings];
+    // Snapshot immutable settings so concurrent tasks never race on shared singleton properties
+    SMTSettingsManager *settings = [[SMTSettingsManager shared] snapshotCopy];
+
+    NSString *normComicId = [SMTContextStore normalizeComicId:rawComicId fallbackPageURL:pageURL];
+    NSString *normChapterId = [SMTContextStore normalizeChapterId:rawChapterId fallbackPageURL:pageURL];
+    NSString *canonPageId = [SMTContextStore canonicalPageIdForChapterId:normChapterId
+                                                               pageIndex:pageIndex
+                                                          explicitPageId:explicitPageId];
+    SMTStoryContext *initialStory = [[SMTContextStore shared] storyContextForComicId:normComicId
+                                                                          comicTitle:comicTitle
+                                                                             pageURL:pageURL];
+
+    // Full SHA-256 hash on Base64/Canvas payloads eliminates 128-char JPEG header collisions across pages!
+    NSString *imageID = nil;
+    if (imageURL.length > 0) {
+        imageID = imageURL;
+    } else if (base64Data.length > 0) {
+        imageID = [@"b64_" stringByAppendingString:[SMTImageCache sha256:base64Data]];
+    } else {
+        imageID = canonPageId;
+    }
+
+    NSString *cacheKey = [SMTImageCache cacheKeyForImageID:imageID
+                                                   comicId:normComicId
+                                                 chapterId:normChapterId
+                                        contextFingerprint:[initialStory contextFingerprint]
+                                                  settings:settings];
 
     if (!skipCache) {
         NSString *cached = [[SMTImageCache shared] cachedDataURLForKey:cacheKey];
         if (cached.length > 0) {
-            completion(@{@"ok": @YES, @"cached": @YES, @"dataUrl": cached, @"blocksCount": @(1)});
+            completion(@{
+                @"ok": @YES,
+                @"cached": @YES,
+                @"pageId": canonPageId,
+                @"comicId": normComicId,
+                @"chapterId": normChapterId,
+                @"pageIndex": @(pageIndex),
+                @"dataUrl": cached,
+                @"blocksCount": @(1)
+            });
             return;
         }
     }
@@ -813,30 +888,76 @@ static void smt_sort3_int(int *a) {
                                              cookies:cookies
                                           completion:^(UIImage * _Nullable image, NSString * _Nullable error) {
         if (!image) {
-            completion(@{@"ok": @NO, @"error": error ?: @"Không tải được ảnh."});
+            completion(@{
+                @"ok": @NO,
+                @"pageId": canonPageId,
+                @"comicId": normComicId,
+                @"chapterId": normChapterId,
+                @"pageIndex": @(pageIndex),
+                @"error": error ?: @"Không tải được ảnh."
+            });
             return;
         }
 
         dispatch_async(self->_workQueue, ^{
             SMTEngineMode mode = settings.engineMode;
             if (mode == SMTEngineModeFullAIVision && [settings hasActiveAIApiKey]) {
+                SMTPageTranslationContext *pageCtx = [[SMTContextStore shared] preparePageContextForComicId:normComicId
+                                                                                                 comicTitle:comicTitle
+                                                                                                  chapterId:normChapterId
+                                                                                                  pageIndex:pageIndex
+                                                                                             explicitPageId:canonPageId
+                                                                                                    pageURL:pageURL
+                                                                                                   settings:settings];
                 [[SMTTranslatorService shared] detectAndTranslateImageWithAIVision:image
+                                                                       pageContext:pageCtx
                                                                           settings:settings
                                                                         completion:^(NSArray<SMTTextBlock *> * _Nullable blocks, NSString * _Nullable vErr) {
                     if (!blocks) {
-                        completion(@{@"ok": @NO, @"error": vErr ?: @"Lỗi AI Vision."});
+                        completion(@{
+                            @"ok": @NO,
+                            @"pageId": canonPageId,
+                            @"comicId": normComicId,
+                            @"chapterId": normChapterId,
+                            @"pageIndex": @(pageIndex),
+                            @"error": vErr ?: @"Lỗi AI Vision."
+                        });
                         return;
                     }
                     if (blocks.count == 0) {
-                        completion(@{@"ok": @YES, @"noText": @YES, @"blocksCount": @(0)});
+                        completion(@{
+                            @"ok": @YES,
+                            @"noText": @YES,
+                            @"pageId": canonPageId,
+                            @"comicId": normComicId,
+                            @"chapterId": normChapterId,
+                            @"pageIndex": @(pageIndex),
+                            @"blocksCount": @(0)
+                        });
                         return;
                     }
                     NSString *rendered = [self renderTranslatedBlocks:blocks ontoImage:image settings:settings];
                     if (rendered.length > 0) {
                         [[SMTImageCache shared] storeDataURL:rendered forKey:cacheKey];
-                        completion(@{@"ok": @YES, @"dataUrl": rendered, @"blocksCount": @(blocks.count)});
+                        completion(@{
+                            @"ok": @YES,
+                            @"pageId": canonPageId,
+                            @"comicId": normComicId,
+                            @"chapterId": normChapterId,
+                            @"pageIndex": @(pageIndex),
+                            @"dataUrl": rendered,
+                            @"blocksCount": @(blocks.count)
+                        });
                     } else {
-                        completion(@{@"ok": @YES, @"noText": @YES, @"blocksCount": @(0)});
+                        completion(@{
+                            @"ok": @YES,
+                            @"noText": @YES,
+                            @"pageId": canonPageId,
+                            @"comicId": normComicId,
+                            @"chapterId": normChapterId,
+                            @"pageIndex": @(pageIndex),
+                            @"blocksCount": @(0)
+                        });
                     }
                 }];
                 return;
@@ -845,24 +966,65 @@ static void smt_sort3_int(int *a) {
             // Hybrid AI (Grok / Gemini / Custom) or Free Google: Run A12Z Neural Engine Vision OCR first
             NSArray<SMTTextBlock *> *ocrBlocks = [self detectTextBlocksInImage:image settings:settings];
             if (ocrBlocks.count == 0) {
-                completion(@{@"ok": @YES, @"noText": @YES, @"blocksCount": @(0)});
+                completion(@{
+                    @"ok": @YES,
+                    @"noText": @YES,
+                    @"pageId": canonPageId,
+                    @"comicId": normComicId,
+                    @"chapterId": normChapterId,
+                    @"pageIndex": @(pageIndex),
+                    @"blocksCount": @(0)
+                });
                 return;
             }
 
+            // Snapshot isolated Story Context + 1-2 preceding pages' Sliding Window right before LLM call
+            SMTPageTranslationContext *pageCtx = [[SMTContextStore shared] preparePageContextForComicId:normComicId
+                                                                                             comicTitle:comicTitle
+                                                                                              chapterId:normChapterId
+                                                                                              pageIndex:pageIndex
+                                                                                         explicitPageId:canonPageId
+                                                                                                pageURL:pageURL
+                                                                                               settings:settings];
+
             [[SMTTranslatorService shared] translateBlocks:ocrBlocks
+                                               pageContext:pageCtx
                                                   settings:settings
                                                 completion:^(BOOL success, NSString * _Nullable tErr) {
                 if (!success) {
-                    completion(@{@"ok": @NO, @"error": tErr ?: @"Dịch văn bản thất bại."});
+                    completion(@{
+                        @"ok": @NO,
+                        @"pageId": canonPageId,
+                        @"comicId": normComicId,
+                        @"chapterId": normChapterId,
+                        @"pageIndex": @(pageIndex),
+                        @"error": tErr ?: @"Dịch văn bản thất bại."
+                    });
                     return;
                 }
                 dispatch_async(self->_workQueue, ^{
                     NSString *rendered = [self renderTranslatedBlocks:ocrBlocks ontoImage:image settings:settings];
                     if (rendered.length > 0) {
                         [[SMTImageCache shared] storeDataURL:rendered forKey:cacheKey];
-                        completion(@{@"ok": @YES, @"dataUrl": rendered, @"blocksCount": @(ocrBlocks.count)});
+                        completion(@{
+                            @"ok": @YES,
+                            @"pageId": canonPageId,
+                            @"comicId": normComicId,
+                            @"chapterId": normChapterId,
+                            @"pageIndex": @(pageIndex),
+                            @"dataUrl": rendered,
+                            @"blocksCount": @(ocrBlocks.count)
+                        });
                     } else {
-                        completion(@{@"ok": @YES, @"noText": @YES, @"blocksCount": @(0)});
+                        completion(@{
+                            @"ok": @YES,
+                            @"noText": @YES,
+                            @"pageId": canonPageId,
+                            @"comicId": normComicId,
+                            @"chapterId": normChapterId,
+                            @"pageIndex": @(pageIndex),
+                            @"blocksCount": @(0)
+                        });
                     }
                 });
             }];

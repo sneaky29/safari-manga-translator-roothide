@@ -2,6 +2,7 @@
 #import <WebKit/WebKit.h>
 #import <objc/runtime.h>
 #import "SMTModels.h"
+#import "SMTContextStore.h"
 #import "SMTTranslatorService.h"
 #import "SMTImageProcessor.h"
 #import "SMTUserScript.h"
@@ -75,11 +76,23 @@ static const char kSMTAttachedControllerKey = 0;
 
     NSDictionary *body = (NSDictionary *)message.body;
     NSString *action = [body[@"action"] isKindOfClass:[NSString class]] ? body[@"action"] : @"";
+    NSString *comicId = [body[@"comicId"] isKindOfClass:[NSString class]] ? body[@"comicId"] : nil;
+    NSString *comicTitle = [body[@"comicTitle"] isKindOfClass:[NSString class]] ? body[@"comicTitle"] : nil;
+    NSString *chapterId = [body[@"chapterId"] isKindOfClass:[NSString class]] ? body[@"chapterId"] : nil;
+    NSString *pageUrl = [body[@"pageUrl"] isKindOfClass:[NSString class]] ? body[@"pageUrl"] : nil;
 
     if ([action isEqualToString:@"getSettings"]) {
+        SMTStoryContext *storyCtx = [[SMTContextStore shared] storyContextForComicId:comicId
+                                                                          comicTitle:comicTitle
+                                                                             pageURL:pageUrl];
+        NSUInteger winCount = [[SMTContextStore shared] windowPageCountForComicId:comicId
+                                                                        chapterId:chapterId
+                                                                          pageURL:pageUrl];
         NSDictionary *resp = @{
             @"ok": @YES,
             @"settings": [[SMTSettingsManager shared] toDictionary],
+            @"storyContext": [storyCtx toDictionary],
+            @"windowPageCount": @(winCount),
             @"cacheCount": @([[SMTImageCache shared] diskCacheCount])
         };
         replyHandler(resp, nil);
@@ -90,10 +103,43 @@ static const char kSMTAttachedControllerKey = 0;
         if ([body[@"settings"] isKindOfClass:[NSDictionary class]]) {
             [[SMTSettingsManager shared] updateFromDictionary:body[@"settings"]];
         }
+        SMTStoryContext *updatedStory = nil;
+        if ([body[@"storyContext"] isKindOfClass:[NSDictionary class]]) {
+            updatedStory = [[SMTContextStore shared] updateUserStoryContext:body[@"storyContext"]
+                                                                 forComicId:comicId
+                                                                  chapterId:chapterId
+                                                                    pageURL:pageUrl];
+        } else {
+            updatedStory = [[SMTContextStore shared] storyContextForComicId:comicId
+                                                                 comicTitle:comicTitle
+                                                                    pageURL:pageUrl];
+        }
         replyHandler(@{
             @"ok": @YES,
-            @"settings": [[SMTSettingsManager shared] toDictionary]
+            @"settings": [[SMTSettingsManager shared] toDictionary],
+            @"storyContext": [updatedStory toDictionary]
         }, nil);
+        return;
+    }
+
+    if ([action isEqualToString:@"resetStoryContext"]) {
+        BOOL learnedOnly = [body[@"learnedOnly"] boolValue];
+        SMTStoryContext *resetCtx = [[SMTContextStore shared] resetStoryContextForComicId:comicId
+                                                                                chapterId:chapterId
+                                                                                  pageURL:pageUrl
+                                                                         clearLearnedOnly:learnedOnly];
+        replyHandler(@{
+            @"ok": @YES,
+            @"storyContext": [resetCtx toDictionary]
+        }, nil);
+        return;
+    }
+
+    if ([action isEqualToString:@"clearChapterWindow"]) {
+        [[SMTContextStore shared] clearChapterWindowForComicId:comicId
+                                                     chapterId:chapterId
+                                                       pageURL:pageUrl];
+        replyHandler(@{@"ok": @YES}, nil);
         return;
     }
 

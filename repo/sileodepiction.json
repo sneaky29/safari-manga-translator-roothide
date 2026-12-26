@@ -48,7 +48,7 @@
         },
         {
           "class": "DepictionMarkdownView",
-          "markdown": "- **Tích hợp sẵn Grok TeamSocLo (`https://gpt.teamsoclo.site/v1`):** Chọn sẵn model `grok-4.7`, `grok-4.6`, `grok-4.5`, tối ưu `reasoning_effort: low` tiết kiệm 80% token và tự nhận diện key `sk-...`.\n- **Sửa triệt để lỗi kết nối Google Translate khi dịch chap dài 100 ảnh:** Gộp toàn bộ bóng thoại của 1 ảnh vào 1 request `POST` duy nhất và tự động chuyển đổi qua 3 máy chủ Google dự phòng + tự thử lại khi gặp giới hạn tốc độ 429."
+          "markdown": "- **Cố định tuyệt đối văn phong, xưng hô & ngữ cảnh liên trang (v1.4):** Tách riêng **Hồ sơ Bộ truyện (Story Context)** gồm Thể loại (`genre`), Văn phong (`tone`), Từ điển tên riêng (`glossary`) và Bảng xưng hô (`pronouns`) ghim cố định ở đầu System Prompt.\n- **Cô lập State theo `(comic_id, chapter_id, page_index)` & Cửa sổ trượt (Sliding Window):** Tự truyền tham chiếu read-only 1–2 trang liền trước theo đúng thứ tự đọc (hỗ trợ cả Manga Nhật đọc Phải → Trái), khóa chặt ánh xạ JSON `page_id` + `bubble_id`, băm SHA-256 đầy đủ cho ảnh Canvas/Base64 chống nhảy trang 100%."
         }
       ]
     }

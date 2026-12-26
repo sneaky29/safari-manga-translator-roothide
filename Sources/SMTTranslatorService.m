@@ -4,6 +4,49 @@
 static NSString * const kSMTSafariUserAgent =
     @"Mozilla/5.0 (iPad; CPU OS 16_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.0 Mobile/15E148 Safari/604.1";
 
+@interface SMTTranslatorService ()
++ (nullable NSString *)pickPreferredModelFromList:(nullable NSArray<NSString *> *)models excluding:(nullable NSString *)excluded;
+- (void)translateBlocksWithOpenAIBase:(NSString *)normalizedBase
+                               apiKey:(NSString *)apiKey
+                                model:(NSString *)modelName
+                         systemPrompt:(NSString *)systemPrompt
+                           userPrompt:(NSString *)userPrompt
+                       expectedPageId:(NSString *)expectedPageId
+                       allowReasoning:(BOOL)allowReasoning
+                      allowJsonFormat:(BOOL)allowJsonFormat
+                           retryCount:(NSInteger)retryCount
+                               blocks:(NSArray<SMTTextBlock *> *)blocks
+                           completion:(void (^)(BOOL success, NSInteger httpStatus, NSDictionary * _Nullable contextNotes, NSString * _Nullable error))completion;
+- (void)translateBlocksWithGeminiSystemPrompt:(NSString *)systemPrompt
+                                   userPrompt:(NSString *)userPrompt
+                               expectedPageId:(NSString *)expectedPageId
+                                   retryCount:(NSInteger)retryCount
+                                       blocks:(NSArray<SMTTextBlock *> *)blocks
+                                     settings:(SMTSettingsManager *)settings
+                                   completion:(void (^)(BOOL success, NSDictionary * _Nullable contextNotes, NSString * _Nullable error))completion;
+- (void)translateBlocksWithFreeGoogle:(NSArray<SMTTextBlock *> *)blocks
+                          pageContext:(SMTPageTranslationContext *)pageCtx
+                             settings:(SMTSettingsManager *)settings
+                           completion:(void (^)(BOOL success, NSString * _Nullable error))completion;
+- (void)tryGoogleEndpointAtIndex:(NSUInteger)idx
+                       endpoints:(NSArray<NSDictionary *> *)endpoints
+                        postBody:(NSData *)postBody
+                          blocks:(NSArray<SMTTextBlock *> *)blocks
+                      completion:(void (^)(BOOL success, NSString * _Nullable error))completion;
+- (void)processVisionTileAtIndex:(NSUInteger)tileIdx
+                       tileRects:(NSArray<NSValue *> *)tileRects
+                       fullImage:(UIImage *)fullImage
+                    systemPrompt:(NSString *)systemPrompt
+                     pageContext:(SMTPageTranslationContext *)pageCtx
+                        settings:(SMTSettingsManager *)settings
+               accumulatedBlocks:(NSMutableArray<SMTTextBlock *> *)accumulatedBlocks
+              mergedContextNotes:(NSMutableDictionary *)mergedContextNotes
+                      completion:(void (^)(NSString * _Nullable error))completion;
+- (void)fetchAvailableModelsFromOpenAIBase:(NSString *)normBase
+                                    apiKey:(NSString *)key
+                                completion:(void (^)(NSArray<NSString *> * _Nullable models, NSString * _Nullable error))completion;
+@end
+
 @implementation SMTTranslatorService {
     NSURLSession *_session;
 }
@@ -122,9 +165,8 @@ static NSString * const kSMTSafariUserAgent =
     }] resume];
 }
 
-#pragma mark - URL & JSON Helpers
+#pragma mark - URL & Strict Structured JSON Helpers
 
-/* Normalizes OpenAI-compatible Base URLs so missing /v1 or doubled /v1/v1 never causes 404 */
 + (NSString *)normalizeOpenAIBaseURL:(NSString *)rawBase {
     NSString *b = [(rawBase ?: @"") stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     if (b.length == 0) return @"https://gpt.teamsoclo.site/v1";
@@ -149,42 +191,50 @@ static NSString * const kSMTSafariUserAgent =
     return b;
 }
 
-+ (nullable id)extractJSONFromText:(NSString *)rawText {
++ (nullable NSDictionary *)extractJSONObjectDictionaryFromText:(NSString *)rawText {
     if (rawText.length == 0) return nil;
-    NSString *trimmed = [rawText stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    // Strip <think>...</think> blocks if any proxy model emits reasoning tags inline
-    NSRange thinkEnd = [trimmed rangeOfString:@"</think>" options:NSCaseInsensitiveSearch];
-    if (thinkEnd.location != NSNotFound) {
-        trimmed = [[trimmed substringFromIndex:thinkEnd.location + thinkEnd.length]
-                   stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    }
-    if ([trimmed hasPrefix:@"```"]) {
-        NSRange firstNewline = [trimmed rangeOfString:@"\n"];
-        if (firstNewline.location != NSNotFound) {
-            trimmed = [trimmed substringFromIndex:firstNewline.location + 1];
-        }
-        if ([trimmed hasSuffix:@"```"]) {
-            trimmed = [trimmed substringToIndex:trimmed.length - 3];
-        }
-        trimmed = [trimmed stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    }
-    NSData *d = [trimmed dataUsingEncoding:NSUTF8StringEncoding];
-    id obj = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
-    if ([obj isKindOfClass:[NSDictionary class]]) {
-        NSDictionary *dict = (NSDictionary *)obj;
-        for (NSString *k in dict) {
-            if ([dict[k] isKindOfClass:[NSArray class]]) {
-                return dict[k];
-            }
-        }
-    }
-    if (obj) return obj;
+    NSString *cleaned = rawText;
 
-    NSRange openArr = [trimmed rangeOfString:@"["];
-    NSRange closeArr = [trimmed rangeOfString:@"]" options:NSBackwardsSearch];
-    if (openArr.location != NSNotFound && closeArr.location != NSNotFound && closeArr.location > openArr.location) {
-        NSString *sub = [trimmed substringWithRange:NSMakeRange(openArr.location, closeArr.location - openArr.location + 1)];
-        return [NSJSONSerialization JSONObjectWithData:[sub dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
+    // Strip all <think>...</think> reasoning blocks cleanly
+    NSRegularExpression *thinkRe = [NSRegularExpression regularExpressionWithPattern:@"<think>[\\s\\S]*?</think>"
+                                                                             options:NSRegularExpressionCaseInsensitive
+                                                                               error:nil];
+    if (thinkRe) {
+        cleaned = [thinkRe stringByReplacingMatchesInString:cleaned options:0 range:NSMakeRange(0, cleaned.length) withTemplate:@""];
+    }
+    cleaned = [cleaned stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+
+    // Strip markdown code fences ```json ... ```
+    if ([cleaned hasPrefix:@"```"]) {
+        NSRange firstNewline = [cleaned rangeOfString:@"\n"];
+        if (firstNewline.location != NSNotFound) {
+            cleaned = [cleaned substringFromIndex:firstNewline.location + 1];
+        }
+        NSRange endFence = [cleaned rangeOfString:@"```" options:NSBackwardsSearch];
+        if (endFence.location != NSNotFound) {
+            cleaned = [cleaned substringToIndex:endFence.location];
+        }
+        cleaned = [cleaned stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    }
+
+    NSData *directData = [cleaned dataUsingEncoding:NSUTF8StringEncoding];
+    if (directData) {
+        id obj = [NSJSONSerialization JSONObjectWithData:directData options:0 error:nil];
+        if ([obj isKindOfClass:[NSDictionary class]]) {
+            return (NSDictionary *)obj;
+        }
+    }
+
+    // Fallback: locate outer JSON object { ... }
+    NSRange openBrace = [cleaned rangeOfString:@"{"];
+    NSRange closeBrace = [cleaned rangeOfString:@"}" options:NSBackwardsSearch];
+    if (openBrace.location != NSNotFound && closeBrace.location != NSNotFound && closeBrace.location > openBrace.location) {
+        NSString *sub = [cleaned substringWithRange:NSMakeRange(openBrace.location, closeBrace.location - openBrace.location + 1)];
+        NSData *subData = [sub dataUsingEncoding:NSUTF8StringEncoding];
+        id obj = subData ? [NSJSONSerialization JSONObjectWithData:subData options:0 error:nil] : nil;
+        if ([obj isKindOfClass:[NSDictionary class]]) {
+            return (NSDictionary *)obj;
+        }
     }
     return nil;
 }
@@ -199,10 +249,16 @@ static NSString * const kSMTSafariUserAgent =
     if (![content isKindOfClass:[NSDictionary class]]) return nil;
     NSArray *parts = content[@"parts"];
     if (![parts isKindOfClass:[NSArray class]] || parts.count == 0) return nil;
-    NSDictionary *firstPart = parts.firstObject;
-    if (![firstPart isKindOfClass:[NSDictionary class]]) return nil;
-    NSString *txt = firstPart[@"text"];
-    return [txt isKindOfClass:[NSString class]] ? txt : nil;
+    NSMutableString *joined = [NSMutableString string];
+    for (NSDictionary *part in parts) {
+        if (![part isKindOfClass:[NSDictionary class]]) continue;
+        if ([part[@"thought"] boolValue]) continue;
+        NSString *txt = part[@"text"];
+        if ([txt isKindOfClass:[NSString class]]) {
+            [joined appendString:txt];
+        }
+    }
+    return joined.length > 0 ? joined : nil;
 }
 
 + (nullable NSString *)extractOpenAITextFromResponse:(id)json {
@@ -240,18 +296,174 @@ static NSString * const kSMTSafariUserAgent =
     ];
 }
 
-+ (NSString *)vietnameseScanlationSystemPrompt {
-    return @"Bạn là biên dịch viên truyện tranh (Manhwa Hàn, Manga Nhật, Manhua Trung, bao gồm cả truyện tình cảm/hành động/18+) chuyên nghiệp sang Tiếng Việt.\n"
-           @"QUY TẮC DỊCH:\n"
-           @"1. Dịch sang lời thoại Tiếng Việt tự nhiên, giàu cảm xúc, đúng ngữ cảnh nói chuyện đời thường trong truyện tranh (KHÔNG dịch máy cứng nhắc — ví dụ '그거 보여줘' dịch là 'Cho em/anh xem cái đó đi', chữ SFX '두근' dịch là 'Thình thịch').\n"
-           @"2. Xưng hô tự nhiên, nhất quán giữa các câu trong cùng trang; câu ngắn gọn để đặt vừa bên trong ô thoại.\n"
-           @"3. Nếu mục nào chỉ là ký tự rác OCR vô nghĩa hoặc địa chỉ web/watermark/quảng cáo casino, đặt \"vi\": \"\".\n"
-           @"4. CHỈ trả về đúng mảng JSON nguyên bản: [{\"id\": 0, \"vi\": \"...\"}] (không giải thích thêm).";
+#pragma mark - Pinned Story Context System Prompt + Sliding Window User Prompt
+
++ (NSString *)buildPinnedSystemPromptWithStoryContext:(SMTStoryContext *)storyCtx
+                                    wantsContextNotes:(BOOL)wantsContextNotes
+                                             isVision:(BOOL)isVision {
+    NSString *pinnedHeader = [storyCtx pinnedSystemPromptBlock];
+
+    NSMutableString *prompt = [NSMutableString stringWithCapacity:2048];
+    // ALWAYS pin Story Context at index 0 of System Prompt so it is never displaced or diluted
+    [prompt appendString:pinnedHeader];
+    [prompt appendString:@"\n\n"];
+
+    [prompt appendString:@"VAI TRÒ & QUY TẮC DỊCH BẮT BUỘC:\n"];
+    [prompt appendString:@"1. Bạn là biên dịch viên truyện tranh chuyên nghiệp sang Tiếng Việt. Mọi câu thoại PHẢI bám sát tuyệt đối [STORY CONTEXT] ở trên (đúng thể loại `genre`, đúng văn phong `tone`, đúng tên riêng trong `glossary`, và đúng cặp đại từ trong `pronouns`).\n"];
+    [prompt appendString:@"2. KHÔNG suy diễn lệch thể loại (ví dụ: truyện hành động/cổ trang/học đường tuyệt đối không dùng giọng tán tỉnh 18+; truyện kiếm hiệp/cổ trang không dùng tiếng lóng hiện đại). Nếu có phần [THAM CHIẾU 1-2 TRANG LIỀN TRƯỚC], phải nối tiếp mượt mạch hội thoại và giữ nguyên ngôi xưng hô giữa các nhân vật đang nói chuyện.\n"];
+    [prompt appendString:@"3. Câu dịch gọn gàng, tự nhiên như lời nói thật của nhân vật để trình bày vừa khít bên trong khung thoại.\n"];
+
+    if (!isVision) {
+        [prompt appendString:@"4. QUY TẮC ÁNH XẠ CHẶT CHẼ (`page_id` & `bubble_id`):\n"];
+        [prompt appendString:@"   - Phải sao chép CHÍNH XÁC 100% chuỗi `page_id` và từng `bubble_id` từ Input sang Output.\n"];
+        [prompt appendString:@"   - CẤM gộp 2 `bubble_id` làm một, CẤM bỏ sót hay tự đổi tên `bubble_id`. Nếu một `bubble_id` chỉ là ký tự rác OCR vô nghĩa, URL watermark hoặc quảng cáo web, vẫn giữ `bubble_id` đó và đặt `\"vi\": \"\"`.\n"];
+        [prompt appendString:@"   - TUYỆT ĐỐI KHÔNG dịch lại các câu nằm trong khối [THAM CHIẾU 1-2 TRANG LIỀN TRƯỚC].\n"];
+        [prompt appendString:@"5. ĐỊNH DẠNG ĐẦU RA: Chỉ trả về DUY NHẤT 1 JSON Object hợp lệ theo đúng cấu trúc sau (không thêm văn bản giải thích ngoài JSON):\n"];
+        if (wantsContextNotes) {
+            [prompt appendString:@"{\n"
+                                 @"  \"page_id\": \"<giống hệt page_id đầu vào>\",\n"
+                                 @"  \"translations\": [\n"
+                                 @"    {\"bubble_id\": \"<giống hệt bubble_id đầu vào>\", \"vi\": \"<bản dịch Tiếng Việt>\"}\n"
+                                 @"  ],\n"
+                                 @"  \"context_notes\": {\n"
+                                 @"    \"detected_genre\": \"<chọn 1: action_system | murim_cultivation | school_slice | romance_drama | fantasy_isekai | thriller_noir | mature_18>\",\n"
+                                 @"    \"detected_tone\": \"<chọn 1: natural_comic | casual_street | archaic_wuxia | polite_emotional | bold_intimate>\",\n"
+                                 @"    \"scene_summary\": \"<tóm tắt bối cảnh trang hiện tại trong 1 câu ngắn dưới 15 từ>\",\n"
+                                 @"    \"glossary\": [\"<Từ gốc> = <Tên riêng/Thuật ngữ Tiếng Việt mới xuất hiện>\"],\n"
+                                 @"    \"pronouns\": [\"<Nhân vật A> -> <Nhân vật B>: <Xưng - Hô>\"]\n"
+                                 @"  }\n"
+                                 @"}"];
+        } else {
+            [prompt appendString:@"{\n"
+                                 @"  \"page_id\": \"<giống hệt page_id đầu vào>\",\n"
+                                 @"  \"translations\": [\n"
+                                 @"    {\"bubble_id\": \"<giống hệt bubble_id đầu vào>\", \"vi\": \"<bản dịch Tiếng Việt>\"}\n"
+                                 @"  ],\n"
+                                 @"  \"context_notes\": {\n"
+                                 @"    \"scene_summary\": \"<tóm tắt bối cảnh trang hiện tại trong 1 câu ngắn dưới 15 từ>\"\n"
+                                 @"  }\n"
+                                 @"}"];
+        }
+    } else {
+        [prompt appendString:@"4. QUY TẮC ĐỊNH VỊ KHUNG THOẠI VISION (`box_2d`) & ÁNH XẠ (`page_id` & `bubble_id`):\n"];
+        [prompt appendString:@"   - Phát hiện TẤT CẢ các cụm chữ hội thoại và bảng hiệu trong ảnh (hỗ trợ cả chữ dọc tiếng Nhật lẫn chữ ngang Hàn/Trung/Anh).\n"];
+        [prompt appendString:@"   - `box_2d` là `[ymin, xmin, ymax, xmax]` (tọa độ chuẩn hóa từ 0 đến 1000) bao SÁT chữ gốc bên trong bóng thoại, TUYỆT ĐỐI KHÔNG bao gồm đường viền đen của bóng thoại.\n"];
+        [prompt appendString:@"   - Gộp các dòng thuộc cùng 1 bóng thoại thành 1 mục duy nhất; KHÔNG gộp chữ SFX bên ngoài chung với bóng thoại; bỏ qua logo/watermark trang web.\n"];
+        [prompt appendString:@"   - `page_id` trả về PHẢI khớp chính xác 100% với `page_id` được yêu cầu, và mỗi mục có `bubble_id` dạng `<page_id>_b0`, `<page_id>_b1`...\n"];
+        [prompt appendString:@"5. ĐỊNH DẠNG ĐẦU RA: Chỉ trả về DUY NHẤT 1 JSON Object hợp lệ:\n"
+                             @"{\n"
+                             @"  \"page_id\": \"<giống hệt page_id yêu cầu>\",\n"
+                             @"  \"bubbles\": [\n"
+                             @"    {\"bubble_id\": \"<page_id>_b0\", \"box_2d\": [ymin, xmin, ymax, xmax], \"src\": \"<chữ gốc>\", \"vi\": \"<bản dịch Tiếng Việt>\"}\n"
+                             @"  ],\n"
+                             @"  \"context_notes\": {\n"
+                             @"    \"detected_genre\": \"action_system | murim_cultivation | school_slice | romance_drama | fantasy_isekai | thriller_noir | mature_18\",\n"
+                             @"    \"detected_tone\": \"natural_comic | casual_street | archaic_wuxia | polite_emotional | bold_intimate\",\n"
+                             @"    \"scene_summary\": \"<tóm tắt ngắn dưới 15 từ>\",\n"
+                             @"    \"glossary\": [\"<Từ gốc> = <Tên Việt>\"],\n"
+                             @"    \"pronouns\": [\"<Nhân vật A> -> <Nhân vật B>: <Xưng - Hô>\"]\n"
+                             @"  }\n"
+                             @"}"];
+    }
+    return prompt;
 }
 
-#pragma mark - Text Block Translation Dispatcher
++ (NSString *)buildUserPromptForBlocks:(NSArray<SMTTextBlock *> *)blocks
+                           pageContext:(SMTPageTranslationContext *)pageCtx {
+    NSMutableArray<NSDictionary *> *bubblesPayload = [NSMutableArray arrayWithCapacity:blocks.count];
+    for (NSUInteger i = 0; i < blocks.count; i++) {
+        NSString *bid = [NSString stringWithFormat:@"%@_b%lu", pageCtx.pageId, (unsigned long)i];
+        blocks[i].bubbleId = bid;
+        [bubblesPayload addObject:@{
+            @"bubble_id": bid,
+            @"text": blocks[i].sourceText ?: @""
+        }];
+    }
+
+    NSDictionary *inputObj = @{
+        @"page_id": pageCtx.pageId,
+        @"page_index": @(pageCtx.pageIndex),
+        @"bubbles": bubblesPayload
+    };
+    NSData *jsonData = [NSJSONSerialization dataWithJSONObject:inputObj options:0 error:nil];
+    NSString *inputJSON = [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding] ?: @"{}";
+
+    NSMutableString *userMsg = [NSMutableString stringWithCapacity:inputJSON.length + pageCtx.slidingWindowReference.length + 160];
+    if (pageCtx.slidingWindowReference.length > 0) {
+        [userMsg appendString:pageCtx.slidingWindowReference];
+        [userMsg appendString:@"\n"];
+    }
+    [userMsg appendFormat:@"[TRANG HIỆN TẠI CẦN DỊCH — BẮT BUỘC GIỮ NGUYÊN page_id \"%@\" VÀ TỪNG bubble_id]:\n%@",
+     pageCtx.pageId, inputJSON];
+    return userMsg;
+}
+
++ (BOOL)validateAndApplyStructuredResponse:(NSString *)rawResponseText
+                            expectedPageId:(NSString *)expectedPageId
+                                    blocks:(NSArray<SMTTextBlock *> *)blocks
+                           outContextNotes:(NSDictionary * _Nullable * _Nullable)outContextNotes
+                                  outError:(NSString * _Nullable * _Nullable)outError {
+    NSDictionary *dict = [self extractJSONObjectDictionaryFromText:rawResponseText];
+    if (![dict isKindOfClass:[NSDictionary class]]) {
+        if (outError) *outError = @"AI không trả về JSON Object hợp lệ.";
+        return NO;
+    }
+
+    NSString *returnedPageId = [dict[@"page_id"] isKindOfClass:[NSString class]]
+        ? [(NSString *)dict[@"page_id"] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]
+        : @"";
+    if (returnedPageId.length == 0 || ![returnedPageId isEqualToString:expectedPageId]) {
+        if (outError) {
+            *outError = [NSString stringWithFormat:@"Lệch khóa page_id (mong đợi '%@', nhận '%@').",
+                         expectedPageId, returnedPageId ?: @"nil"];
+        }
+        return NO;
+    }
+
+    NSArray *translations = [dict[@"translations"] isKindOfClass:[NSArray class]] ? dict[@"translations"] : nil;
+    if (!translations) {
+        if (outError) *outError = @"Thiếu mảng 'translations' trong JSON trả về.";
+        return NO;
+    }
+
+    NSMutableDictionary<NSString *, SMTTextBlock *> *blockByBubbleId = [NSMutableDictionary dictionaryWithCapacity:blocks.count];
+    for (SMTTextBlock *b in blocks) {
+        if (b.bubbleId.length > 0) {
+            blockByBubbleId[b.bubbleId] = b;
+        }
+    }
+
+    NSUInteger matchedBubbleIds = 0;
+    for (NSDictionary *item in translations) {
+        if (![item isKindOfClass:[NSDictionary class]]) continue;
+        NSString *bid = [item[@"bubble_id"] isKindOfClass:[NSString class]]
+            ? [(NSString *)item[@"bubble_id"] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]
+            : @"";
+        id viVal = item[@"vi"];
+        if (bid.length == 0 || ![viVal isKindOfClass:[NSString class]]) continue;
+
+        SMTTextBlock *target = blockByBubbleId[bid];
+        if (target) {
+            target.translatedText = [(NSString *)viVal stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            matchedBubbleIds++;
+        }
+    }
+
+    if (blocks.count > 0 && matchedBubbleIds == 0) {
+        if (outError) *outError = @"Không khớp được bubble_id nào với khung thoại trên trang.";
+        return NO;
+    }
+
+    if (outContextNotes && [dict[@"context_notes"] isKindOfClass:[NSDictionary class]]) {
+        *outContextNotes = dict[@"context_notes"];
+    }
+    return YES;
+}
+
+#pragma mark - Text Block Translation Dispatcher (Isolated Context, Zero Silent Google Fallback Poisoning)
 
 - (void)translateBlocks:(NSArray<SMTTextBlock *> *)blocks
+            pageContext:(SMTPageTranslationContext *)pageCtx
                settings:(SMTSettingsManager *)settings
              completion:(void (^)(BOOL success, NSString * _Nullable error))completion {
     if (blocks.count == 0) {
@@ -259,18 +471,34 @@ static NSString * const kSMTSafariUserAgent =
         return;
     }
 
+    // Only use Free Google Translate when user explicitly chose Mode 2 (Free) or has not entered any AI API key
     if (settings.engineMode == SMTEngineModeFreeGoogle || ![settings hasActiveAIApiKey]) {
-        [self translateBlocksWithFreeGoogle:blocks settings:settings completion:completion];
+        [self translateBlocksWithFreeGoogle:blocks pageContext:pageCtx settings:settings completion:completion];
         return;
     }
 
+    NSString *systemPrompt = [SMTTranslatorService buildPinnedSystemPromptWithStoryContext:pageCtx.storyContext
+                                                                         wantsContextNotes:pageCtx.wantsContextNotes
+                                                                                  isVision:NO];
+    NSString *userPrompt = [SMTTranslatorService buildUserPromptForBlocks:blocks pageContext:pageCtx];
+
     NSString *prov = settings.aiProvider ?: @"teamsoclo";
     if ([prov isEqualToString:@"gemini"]) {
-        [self translateBlocksWithGemini:blocks settings:settings completion:^(BOOL ok, NSString *err) {
+        [self translateBlocksWithGeminiSystemPrompt:systemPrompt
+                                         userPrompt:userPrompt
+                                     expectedPageId:pageCtx.pageId
+                                         retryCount:0
+                                             blocks:blocks
+                                           settings:settings
+                                         completion:^(BOOL ok, NSDictionary *ctxNotes, NSString *err) {
             if (ok) {
+                [[SMTContextStore shared] recordCompletedPage:pageCtx
+                                                       blocks:blocks
+                                                 contextNotes:ctxNotes
+                                            allowAutoLearning:settings.autoLearnStoryContext];
                 completion(YES, nil);
             } else {
-                [self translateBlocksWithFreeGoogle:blocks settings:settings completion:completion];
+                completion(NO, err ?: @"Gemini dịch thất bại.");
             }
         }];
         return;
@@ -284,54 +512,66 @@ static NSString * const kSMTSafariUserAgent =
     [self translateBlocksWithOpenAIBase:baseURL
                                  apiKey:apiKey
                                   model:model
+                           systemPrompt:systemPrompt
+                             userPrompt:userPrompt
+                         expectedPageId:pageCtx.pageId
                          allowReasoning:YES
+                        allowJsonFormat:YES
                              retryCount:0
                                  blocks:blocks
-                             completion:^(BOOL ok, NSInteger statusCode, NSString *err) {
+                             completion:^(BOOL ok, NSInteger statusCode, NSDictionary *ctxNotes, NSString *err) {
         if (ok) {
+            [[SMTContextStore shared] recordCompletedPage:pageCtx
+                                                   blocks:blocks
+                                             contextNotes:ctxNotes
+                                        allowAutoLearning:settings.autoLearnStoryContext];
             completion(YES, nil);
             return;
         }
 
-        // If TeamSocLo / Grok channel for the chosen model wasn't available on this key, auto-discover from /v1/models!
-        BOOL isModelChannelErr = (statusCode == 404 || statusCode == 400 ||
-                                  (err && ([err rangeOfString:@"channel" options:NSCaseInsensitiveSearch].location != NSNotFound ||
-                                           [err rangeOfString:@"model" options:NSCaseInsensitiveSearch].location != NSNotFound)));
-        if (isModelChannelErr && statusCode != 401) {
-            [self fetchAvailableModelsFromOpenAIBase:baseURL apiKey:apiKey completion:^(NSArray<NSString *> *models, NSString *mErr) {
-                NSString *fallbackModel = [SMTTranslatorService pickPreferredModelFromList:models excluding:model];
-                if (fallbackModel.length > 0) {
-                    if ([prov isEqualToString:@"teamsoclo"]) settings.teamSocloModel = fallbackModel;
-                    else if ([prov isEqualToString:@"grok"]) settings.grokModel = fallbackModel;
-                    else if ([prov isEqualToString:@"custom"]) settings.customModel = fallbackModel;
-
-                    [self translateBlocksWithOpenAIBase:baseURL
-                                                 apiKey:apiKey
-                                                  model:fallbackModel
-                                         allowReasoning:YES
-                                             retryCount:0
-                                                 blocks:blocks
-                                             completion:^(BOOL ok2, NSInteger sc2, NSString *err2) {
-                        if (ok2) {
-                            completion(YES, nil);
-                        } else {
-                            [self translateBlocksWithFreeGoogle:blocks settings:settings completion:completion];
-                        }
-                    }];
-                } else {
-                    [self translateBlocksWithFreeGoogle:blocks settings:settings completion:completion];
-                }
-            }];
-            return;
-        }
-
-        // If 401 Unauthorized on AI key, surface the exact AI key error instead of confusing user with Google Translate error!
         if (statusCode == 401) {
             completion(NO, [NSString stringWithFormat:@"Lỗi API Key (401): %@", err ?: @"Key không hợp lệ hoặc đã hết hạn."]);
             return;
         }
 
-        [self translateBlocksWithFreeGoogle:blocks settings:settings completion:completion];
+        // Auto-discover available model on key if selected model channel returned 404/400
+        BOOL isModelChannelErr = (statusCode == 404 || statusCode == 400 ||
+                                  (err && ([err rangeOfString:@"channel" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                                           [err rangeOfString:@"model" options:NSCaseInsensitiveSearch].location != NSNotFound)));
+        if (isModelChannelErr) {
+            [self fetchAvailableModelsFromOpenAIBase:baseURL apiKey:apiKey completion:^(NSArray<NSString *> *models, NSString *mErr) {
+                NSString *fallbackModel = [SMTTranslatorService pickPreferredModelFromList:models excluding:model];
+                if (fallbackModel.length > 0) {
+                    [[SMTSettingsManager shared] updateActiveModelThreadSafe:fallbackModel forProvider:prov];
+                    [self translateBlocksWithOpenAIBase:baseURL
+                                                 apiKey:apiKey
+                                                  model:fallbackModel
+                                           systemPrompt:systemPrompt
+                                             userPrompt:userPrompt
+                                         expectedPageId:pageCtx.pageId
+                                         allowReasoning:YES
+                                        allowJsonFormat:YES
+                                             retryCount:0
+                                                 blocks:blocks
+                                             completion:^(BOOL ok2, NSInteger sc2, NSDictionary *ctxNotes2, NSString *err2) {
+                        if (ok2) {
+                            [[SMTContextStore shared] recordCompletedPage:pageCtx
+                                                                   blocks:blocks
+                                                             contextNotes:ctxNotes2
+                                                        allowAutoLearning:settings.autoLearnStoryContext];
+                            completion(YES, nil);
+                        } else {
+                            completion(NO, err2 ?: err ?: @"Dịch AI thất bại.");
+                        }
+                    }];
+                } else {
+                    completion(NO, err ?: mErr ?: @"Không gọi được model AI.");
+                }
+            }];
+            return;
+        }
+
+        completion(NO, err ?: @"Dịch AI thất bại.");
     }];
 }
 
@@ -349,41 +589,41 @@ static NSString * const kSMTSafariUserAgent =
     return nil;
 }
 
-#pragma mark - TeamSocLo Grok, xAI Grok & OpenAI-Compatible Client (with 429 Backoff & Reasoning Fallback)
+#pragma mark - TeamSocLo Grok, xAI Grok & OpenAI-Compatible Client (Stateless Isolated Call + Strict JSON Verification)
 
 - (void)translateBlocksWithOpenAIBase:(NSString *)normalizedBase
                                apiKey:(NSString *)apiKey
                                 model:(NSString *)modelName
+                         systemPrompt:(NSString *)systemPrompt
+                           userPrompt:(NSString *)userPrompt
+                       expectedPageId:(NSString *)expectedPageId
                        allowReasoning:(BOOL)allowReasoning
+                      allowJsonFormat:(BOOL)allowJsonFormat
                            retryCount:(NSInteger)retryCount
                                blocks:(NSArray<SMTTextBlock *> *)blocks
-                           completion:(void (^)(BOOL success, NSInteger httpStatus, NSString * _Nullable error))completion {
+                           completion:(void (^)(BOOL success, NSInteger httpStatus, NSDictionary * _Nullable contextNotes, NSString * _Nullable error))completion {
     if (apiKey.length == 0 || normalizedBase.length == 0) {
-        completion(NO, 0, @"Thiếu API Key hoặc Base URL.");
+        completion(NO, 0, nil, @"Thiếu API Key hoặc Base URL.");
         return;
     }
-
-    NSMutableArray *items = [NSMutableArray arrayWithCapacity:blocks.count];
-    for (NSUInteger i = 0; i < blocks.count; i++) {
-        [items addObject:@{@"id": @(i), @"text": blocks[i].sourceText ?: @""}];
-    }
-    NSString *itemsJSON = [[NSString alloc] initWithData:[NSJSONSerialization dataWithJSONObject:items options:0 error:nil]
-                                                encoding:NSUTF8StringEncoding];
 
     NSString *endpoint = [normalizedBase stringByAppendingString:@"/chat/completions"];
     NSString *chosenModel = modelName.length > 0 ? modelName : @"grok-4.7";
 
+    // Brand-new immutable messages array per page call — zero shared mutable chat history!
     NSMutableDictionary *body = [@{
         @"model": chosenModel,
-        @"temperature": @(0.2),
+        @"temperature": @(0.15),
         @"messages": @[
-            @{@"role": @"system", @"content": [SMTTranslatorService vietnameseScanlationSystemPrompt]},
-            @{@"role": @"user", @"content": itemsJSON}
+            @{@"role": @"system", @"content": systemPrompt},
+            @{@"role": @"user", @"content": userPrompt}
         ]
     } mutableCopy];
 
-    // TeamSocLo & xAI Grok 4.5/4.6/4.7 default to high reasoning_effort unless "low" is passed!
-    // Setting "low" cuts token cost by ~80% and responds 4x faster.
+    if (allowJsonFormat) {
+        body[@"response_format"] = @{@"type": @"json_object"};
+    }
+
     NSString *lowModel = chosenModel.lowercaseString;
     BOOL wantsLowReasoning = allowReasoning &&
         ([lowModel hasPrefix:@"grok-4.5"] || [lowModel hasPrefix:@"grok-4.6"] || [lowModel hasPrefix:@"grok-4.7"] ||
@@ -402,15 +642,18 @@ static NSString * const kSMTSafariUserAgent =
     [[_session dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
         NSInteger code = [resp isKindOfClass:[NSHTTPURLResponse class]] ? ((NSHTTPURLResponse *)resp).statusCode : 0;
 
-        // Automatic exponential backoff retry on HTTP 429 (per-minute RPM limit) or transient 502/503/504
-        if ((code == 429 || code == 502 || code == 503 || code == 504 || (err && code == 0)) && retryCount < 2) {
-            double delaySec = (retryCount == 0) ? 1.8 : 3.4;
+        if ((code == 429 || code == 500 || code == 502 || code == 503 || code == 504 || (err && code == 0)) && retryCount < 2) {
+            double delaySec = (retryCount == 0) ? 1.6 : 3.2;
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delaySec * NSEC_PER_SEC)),
                            dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
                 [self translateBlocksWithOpenAIBase:normalizedBase
                                              apiKey:apiKey
                                               model:chosenModel
+                                       systemPrompt:systemPrompt
+                                         userPrompt:userPrompt
+                                     expectedPageId:expectedPageId
                                      allowReasoning:allowReasoning
+                                    allowJsonFormat:allowJsonFormat
                                          retryCount:retryCount + 1
                                              blocks:blocks
                                          completion:completion];
@@ -419,76 +662,104 @@ static NSString * const kSMTSafariUserAgent =
         }
 
         if (err || !data) {
-            completion(NO, code, err.localizedDescription ?: @"Lỗi kết nối máy chủ AI.");
+            completion(NO, code, nil, err.localizedDescription ?: @"Lỗi kết nối máy chủ AI.");
             return;
         }
 
         id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
         NSString *apiErr = [SMTTranslatorService extractAPIErrorMessage:json];
 
-        // If a proxy channel doesn't accept reasoning_effort parameter, retry immediately without it
-        if (code == 400 && wantsLowReasoning && apiErr &&
-            ([apiErr rangeOfString:@"reasoning" options:NSCaseInsensitiveSearch].location != NSNotFound ||
-             [apiErr rangeOfString:@"Unsupported" options:NSCaseInsensitiveSearch].location != NSNotFound)) {
-            [self translateBlocksWithOpenAIBase:normalizedBase
-                                         apiKey:apiKey
-                                          model:chosenModel
-                                 allowReasoning:NO
-                                     retryCount:retryCount
-                                         blocks:blocks
-                                     completion:completion];
-            return;
+        // Compatibility fallbacks if a custom proxy channel rejects reasoning_effort or response_format
+        if (code == 400 && apiErr) {
+            if (wantsLowReasoning &&
+                ([apiErr rangeOfString:@"reasoning" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                 [apiErr rangeOfString:@"Unsupported" options:NSCaseInsensitiveSearch].location != NSNotFound)) {
+                [self translateBlocksWithOpenAIBase:normalizedBase
+                                             apiKey:apiKey
+                                              model:chosenModel
+                                       systemPrompt:systemPrompt
+                                         userPrompt:userPrompt
+                                     expectedPageId:expectedPageId
+                                     allowReasoning:NO
+                                    allowJsonFormat:allowJsonFormat
+                                         retryCount:retryCount
+                                             blocks:blocks
+                                         completion:completion];
+                return;
+            }
+            if (allowJsonFormat &&
+                ([apiErr rangeOfString:@"response_format" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                 [apiErr rangeOfString:@"json_object" options:NSCaseInsensitiveSearch].location != NSNotFound)) {
+                [self translateBlocksWithOpenAIBase:normalizedBase
+                                             apiKey:apiKey
+                                              model:chosenModel
+                                       systemPrompt:systemPrompt
+                                         userPrompt:userPrompt
+                                     expectedPageId:expectedPageId
+                                     allowReasoning:allowReasoning
+                                    allowJsonFormat:NO
+                                         retryCount:retryCount
+                                             blocks:blocks
+                                         completion:completion];
+                return;
+            }
         }
 
         NSString *content = [SMTTranslatorService extractOpenAITextFromResponse:json];
-        id parsed = [SMTTranslatorService extractJSONFromText:content];
-        if (![parsed isKindOfClass:[NSArray class]]) {
-            completion(NO, code, apiErr ?: [NSString stringWithFormat:@"Phản hồi AI không hợp lệ (HTTP %ld).", (long)code]);
+        NSDictionary *ctxNotes = nil;
+        NSString *validationErr = nil;
+        BOOL valid = [SMTTranslatorService validateAndApplyStructuredResponse:content
+                                                               expectedPageId:expectedPageId
+                                                                       blocks:blocks
+                                                              outContextNotes:&ctxNotes
+                                                                     outError:&validationErr];
+        if (!valid) {
+            // Retry once if model produced malformed JSON or mismatched page_id/bubble_id
+            if (code == 200 && retryCount < 1) {
+                [self translateBlocksWithOpenAIBase:normalizedBase
+                                             apiKey:apiKey
+                                              model:chosenModel
+                                       systemPrompt:systemPrompt
+                                         userPrompt:userPrompt
+                                     expectedPageId:expectedPageId
+                                     allowReasoning:allowReasoning
+                                    allowJsonFormat:allowJsonFormat
+                                         retryCount:retryCount + 1
+                                             blocks:blocks
+                                         completion:completion];
+                return;
+            }
+            completion(NO, code, nil, apiErr ?: validationErr ?: [NSString stringWithFormat:@"Phản hồi AI không hợp lệ (HTTP %ld).", (long)code]);
             return;
         }
 
-        BOOL appliedAny = NO;
-        for (NSDictionary *entry in (NSArray *)parsed) {
-            if (![entry isKindOfClass:[NSDictionary class]]) continue;
-            NSNumber *idxNum = entry[@"id"];
-            NSString *vi = entry[@"vi"];
-            if ([idxNum respondsToSelector:@selector(unsignedIntegerValue)] && [vi isKindOfClass:[NSString class]]) {
-                NSUInteger idx = [idxNum unsignedIntegerValue];
-                if (idx < blocks.count) {
-                    blocks[idx].translatedText = [vi stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-                    appliedAny = YES;
-                }
-            }
-        }
-        completion(appliedAny, code, appliedAny ? nil : @"Không nhận được bản dịch từ AI.");
+        completion(YES, code, ctxNotes, nil);
     }] resume];
 }
 
-#pragma mark - Gemini Text Translation (with 429 Backoff)
+#pragma mark - Gemini Text Translation (Pinned systemInstruction + 429 Backoff + Strict JSON Verification)
 
-- (void)translateBlocksWithGemini:(NSArray<SMTTextBlock *> *)blocks
-                         settings:(SMTSettingsManager *)settings
-                       completion:(void (^)(BOOL success, NSString * _Nullable error))completion {
-    NSMutableArray *items = [NSMutableArray arrayWithCapacity:blocks.count];
-    for (NSUInteger i = 0; i < blocks.count; i++) {
-        [items addObject:@{@"id": @(i), @"text": blocks[i].sourceText ?: @""}];
-    }
-    NSData *itemsData = [NSJSONSerialization dataWithJSONObject:items options:0 error:nil];
-    NSString *itemsJSON = [[NSString alloc] initWithData:itemsData encoding:NSUTF8StringEncoding];
-
-    NSString *prompt = [NSString stringWithFormat:@"%@\n\nInput:\n%@",
-                        [SMTTranslatorService vietnameseScanlationSystemPrompt],
-                        itemsJSON];
-
+- (void)translateBlocksWithGeminiSystemPrompt:(NSString *)systemPrompt
+                                   userPrompt:(NSString *)userPrompt
+                               expectedPageId:(NSString *)expectedPageId
+                                   retryCount:(NSInteger)retryCount
+                                       blocks:(NSArray<SMTTextBlock *> *)blocks
+                                     settings:(SMTSettingsManager *)settings
+                                   completion:(void (^)(BOOL success, NSDictionary * _Nullable contextNotes, NSString * _Nullable error))completion {
     NSString *model = settings.geminiModel.length > 0 ? settings.geminiModel : @"gemini-2.5-flash";
-    NSString *encodedKey = [settings.geminiApiKey stringByAddingPercentEncodingWithAllowedCharacters:[NSCharacterSet URLQueryAllowedCharacterSet]];
+    NSString *encodedKey = [[settings activeApiKey] stringByAddingPercentEncodingWithAllowedCharacters:[NSCharacterSet URLQueryAllowedCharacterSet]];
     NSString *urlStr = [NSString stringWithFormat:@"https://generativelanguage.googleapis.com/v1beta/models/%@:generateContent?key=%@", model, encodedKey];
 
     NSDictionary *body = @{
-        @"contents": @[@{@"parts": @[@{@"text": prompt}]}],
+        @"systemInstruction": @{
+            @"parts": @[@{@"text": systemPrompt}]
+        },
+        @"contents": @[
+            @{@"role": @"user", @"parts": @[@{@"text": userPrompt}]}
+        ],
         @"safetySettings": [SMTTranslatorService comicSafetySettings],
         @"generationConfig": @{
-            @"temperature": @(0.2),
+            @"temperature": @(0.15),
             @"responseMimeType": @"application/json"
         }
     };
@@ -500,44 +771,64 @@ static NSString * const kSMTSafariUserAgent =
     req.HTTPBody = [NSJSONSerialization dataWithJSONObject:body options:0 error:nil];
 
     [[_session dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
-        if (err || !data) {
-            completion(NO, err.localizedDescription ?: @"Lỗi kết nối Gemini API.");
-            return;
-        }
-        id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-        NSString *textOut = [SMTTranslatorService extractGeminiTextFromResponse:json];
-        id parsed = [SMTTranslatorService extractJSONFromText:textOut];
-        if (![parsed isKindOfClass:[NSArray class]]) {
-            NSString *apiErr = [SMTTranslatorService extractAPIErrorMessage:json];
-            completion(NO, apiErr ?: @"Phản hồi JSON từ Gemini không hợp lệ.");
+        NSInteger code = [resp isKindOfClass:[NSHTTPURLResponse class]] ? ((NSHTTPURLResponse *)resp).statusCode : 0;
+
+        if ((code == 429 || code == 500 || code == 502 || code == 503 || code == 504 || (err && code == 0)) && retryCount < 2) {
+            double delaySec = (retryCount == 0) ? 1.6 : 3.2;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delaySec * NSEC_PER_SEC)),
+                           dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                [self translateBlocksWithGeminiSystemPrompt:systemPrompt
+                                                 userPrompt:userPrompt
+                                             expectedPageId:expectedPageId
+                                                 retryCount:retryCount + 1
+                                                     blocks:blocks
+                                                   settings:settings
+                                                 completion:completion];
+            });
             return;
         }
 
-        BOOL appliedAny = NO;
-        for (NSDictionary *entry in (NSArray *)parsed) {
-            if (![entry isKindOfClass:[NSDictionary class]]) continue;
-            NSNumber *idxNum = entry[@"id"];
-            NSString *vi = entry[@"vi"];
-            if ([idxNum respondsToSelector:@selector(unsignedIntegerValue)] && [vi isKindOfClass:[NSString class]]) {
-                NSUInteger idx = [idxNum unsignedIntegerValue];
-                if (idx < blocks.count) {
-                    blocks[idx].translatedText = [vi stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-                    appliedAny = YES;
-                }
-            }
+        if (err || !data) {
+            completion(NO, nil, err.localizedDescription ?: @"Lỗi kết nối Gemini API.");
+            return;
         }
-        completion(appliedAny, appliedAny ? nil : @"Không nhận được bản dịch.");
+
+        id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        NSString *textOut = [SMTTranslatorService extractGeminiTextFromResponse:json];
+        NSDictionary *ctxNotes = nil;
+        NSString *validationErr = nil;
+        BOOL valid = [SMTTranslatorService validateAndApplyStructuredResponse:textOut
+                                                               expectedPageId:expectedPageId
+                                                                       blocks:blocks
+                                                              outContextNotes:&ctxNotes
+                                                                     outError:&validationErr];
+        if (!valid) {
+            if (code == 200 && retryCount < 1) {
+                [self translateBlocksWithGeminiSystemPrompt:systemPrompt
+                                                 userPrompt:userPrompt
+                                             expectedPageId:expectedPageId
+                                                 retryCount:retryCount + 1
+                                                     blocks:blocks
+                                                   settings:settings
+                                                 completion:completion];
+                return;
+            }
+            NSString *apiErr = [SMTTranslatorService extractAPIErrorMessage:json];
+            completion(NO, nil, apiErr ?: validationErr ?: @"Phản hồi JSON từ Gemini không hợp lệ.");
+            return;
+        }
+
+        completion(YES, ctxNotes, nil);
     }] resume];
 }
 
-#pragma mark - Batched Multi-Endpoint POST Free Google Translate (Zero Rate-Limit Flood!)
+#pragma mark - Anchor-Locked Free Google Translate (Zero Line-Shift Bug!)
 
 + (nullable NSString *)parseGoogleTranslateResponse:(id)json isClients5:(BOOL)isClients5 {
     if (![json isKindOfClass:[NSArray class]] || [(NSArray *)json count] == 0) return nil;
     NSArray *arr = (NSArray *)json;
 
     if (isClients5) {
-        // clients5 returns ["str"] when sl!=auto, or [["str", "ko"]] when sl=auto
         id first = arr.firstObject;
         if ([first isKindOfClass:[NSString class]]) return (NSString *)first;
         if ([first isKindOfClass:[NSArray class]] && [(NSArray *)first count] > 0 && [first[0] isKindOfClass:[NSString class]]) {
@@ -546,7 +837,6 @@ static NSString * const kSMTSafariUserAgent =
         return nil;
     }
 
-    // translate_a/single returns [[["seg1", ...], ["seg2", ...]], ...]
     id sentences = arr.firstObject;
     if (![sentences isKindOfClass:[NSArray class]]) return nil;
     NSMutableString *out = [NSMutableString string];
@@ -558,7 +848,45 @@ static NSString * const kSMTSafariUserAgent =
     return out.length > 0 ? out : nil;
 }
 
++ (NSUInteger)applyAnchoredGoogleOutput:(NSString *)fullVi toBlocks:(NSArray<SMTTextBlock *> *)blocks {
+    if (fullVi.length == 0 || blocks.count == 0) return 0;
+    if (blocks.count == 1) {
+        NSRegularExpression *stripTag = [NSRegularExpression regularExpressionWithPattern:@"^\\s*\\[\\s*#\\s*0\\s*\\]\\s*"
+                                                                                  options:0
+                                                                                    error:nil];
+        NSString *clean = stripTag
+            ? [stripTag stringByReplacingMatchesInString:fullVi options:0 range:NSMakeRange(0, fullVi.length) withTemplate:@""]
+            : fullVi;
+        blocks[0].translatedText = [clean stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        return blocks[0].translatedText.length > 0 ? 1 : 0;
+    }
+
+    // Parse explicit [#idx] anchors so merged or extra newlines NEVER shift text to the wrong speech bubble
+    NSRegularExpression *re = [NSRegularExpression regularExpressionWithPattern:@"\\[\\s*#\\s*(\\d+)\\s*\\]"
+                                                                        options:0
+                                                                          error:nil];
+    NSArray<NSTextCheckingResult *> *matches = [re matchesInString:fullVi options:0 range:NSMakeRange(0, fullVi.length)];
+    if (matches.count == 0) return 0;
+
+    NSUInteger applied = 0;
+    for (NSUInteger mIdx = 0; mIdx < matches.count; mIdx++) {
+        NSTextCheckingResult *m = matches[mIdx];
+        NSString *numStr = [fullVi substringWithRange:[m rangeAtIndex:1]];
+        NSUInteger bIdx = (NSUInteger)[numStr integerValue];
+        NSUInteger textStart = m.range.location + m.range.length;
+        NSUInteger textEnd = (mIdx + 1 < matches.count) ? matches[mIdx + 1].range.location : fullVi.length;
+        if (bIdx < blocks.count && textEnd >= textStart) {
+            NSString *seg = [fullVi substringWithRange:NSMakeRange(textStart, textEnd - textStart)];
+            seg = [seg stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            blocks[bIdx].translatedText = seg;
+            applied++;
+        }
+    }
+    return applied;
+}
+
 - (void)translateBlocksWithFreeGoogle:(NSArray<SMTTextBlock *> *)blocks
+                          pageContext:(SMTPageTranslationContext *)pageCtx
                              settings:(SMTSettingsManager *)settings
                            completion:(void (^)(BOOL success, NSString * _Nullable error))completion {
     NSString *sl = @"auto";
@@ -568,13 +896,16 @@ static NSString * const kSMTSafariUserAgent =
     else if ([settings.sourceLanguage isEqualToString:@"en"]) sl = @"en";
 
     NSMutableArray<SMTTextBlock *> *nonEmptyBlocks = [NSMutableArray array];
-    NSMutableArray<NSString *> *cleanLines = [NSMutableArray array];
-    for (SMTTextBlock *blk in blocks) {
+    NSMutableArray<NSString *> *anchoredLines = [NSMutableArray array];
+    for (NSUInteger i = 0; i < blocks.count; i++) {
+        SMTTextBlock *blk = blocks[i];
+        blk.bubbleId = [NSString stringWithFormat:@"%@_b%lu", pageCtx.pageId, (unsigned long)i];
         NSString *s = [[blk.sourceText componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]] componentsJoinedByString:@" "];
         s = [s stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
         if (s.length > 0) {
+            NSUInteger localIdx = nonEmptyBlocks.count;
             [nonEmptyBlocks addObject:blk];
-            [cleanLines addObject:s];
+            [anchoredLines addObject:[NSString stringWithFormat:@"[#%lu] %@", (unsigned long)localIdx, s]];
         }
     }
     if (nonEmptyBlocks.count == 0) {
@@ -582,8 +913,7 @@ static NSString * const kSMTSafariUserAgent =
         return;
     }
 
-    // Combine all bubbles on this image into ONE single POST request separated by \n!
-    NSString *joinedQuery = [cleanLines componentsJoinedByString:@"\n"];
+    NSString *joinedQuery = [anchoredLines componentsJoinedByString:@"\n"];
     NSMutableCharacterSet *formAllowed = [[NSCharacterSet URLQueryAllowedCharacterSet] mutableCopy];
     [formAllowed removeCharactersInString:@"&+=?/#"];
     NSString *encodedQ = [joinedQuery stringByAddingPercentEncodingWithAllowedCharacters:formAllowed] ?: @"";
@@ -608,7 +938,7 @@ static NSString * const kSMTSafariUserAgent =
                           blocks:(NSArray<SMTTextBlock *> *)blocks
                       completion:(void (^)(BOOL success, NSString * _Nullable error))completion {
     if (idx >= endpoints.count) {
-        completion(NO, @"Tất cả máy chủ Google Translate đang bận (429). Hãy bật Grok API trong Cài đặt!");
+        completion(NO, @"Tất cả máy chủ Google Translate đang bận (429). Hãy bật Grok / Gemini API trong Cài đặt!");
         return;
     }
 
@@ -625,21 +955,13 @@ static NSString * const kSMTSafariUserAgent =
         if (!err && code == 200 && data.length > 0) {
             id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
             NSString *fullVi = [SMTTranslatorService parseGoogleTranslateResponse:json isClients5:isC5];
-            if (fullVi.length > 0) {
-                NSArray<NSString *> *viLines = [fullVi componentsSeparatedByString:@"\n"];
-                for (NSUInteger i = 0; i < blocks.count; i++) {
-                    if (i < viLines.count) {
-                        blocks[i].translatedText = [viLines[i] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-                    } else if (blocks.count == 1) {
-                        blocks[0].translatedText = [fullVi stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-                    }
-                }
+            NSUInteger applied = [SMTTranslatorService applyAnchoredGoogleOutput:fullVi toBlocks:blocks];
+            if (applied > 0) {
                 completion(YES, nil);
                 return;
             }
         }
 
-        // Fail over seamlessly to next Google Translate endpoint (with brief backoff if shifting after 429)
         double waitSec = (code == 429) ? 0.6 : 0.05;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(waitSec * NSEC_PER_SEC)),
                        dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
@@ -652,7 +974,7 @@ static NSString * const kSMTSafariUserAgent =
     }] resume];
 }
 
-#pragma mark - Full Multimodal AI Vision Mode (TeamSocLo Grok Vision + xAI Vision + Gemini Vision)
+#pragma mark - Full Multimodal AI Vision Mode (Sequential Tile Continuity + Pinned Story Context + page_id Validation)
 
 + (NSData *)resizedJPEGDataForImage:(CGImageRef)cgImg maxEdge:(CGFloat)maxEdge quality:(CGFloat)quality {
     size_t w = CGImageGetWidth(cgImg);
@@ -683,6 +1005,7 @@ static NSString * const kSMTSafariUserAgent =
 }
 
 - (void)detectAndTranslateImageWithAIVision:(UIImage *)image
+                                pageContext:(SMTPageTranslationContext *)pageCtx
                                    settings:(SMTSettingsManager *)settings
                                  completion:(void (^)(NSArray<SMTTextBlock *> * _Nullable blocks, NSString * _Nullable error))completion {
     if (![settings hasActiveAIApiKey]) {
@@ -714,115 +1037,208 @@ static NSString * const kSMTSafariUserAgent =
         [tileRects addObject:[NSValue valueWithCGRect:CGRectMake(0, 0, imgW, imgH)]];
     }
 
-    NSString *prompt =
-        @"Phát hiện TẤT CẢ các cụm chữ hội thoại và bảng hiệu trong trang truyện tranh này (hỗ trợ cả chữ dọc tiếng Nhật và chữ ngang Hàn/Trung/Anh) và dịch sang Tiếng Việt tự nhiên, giàu cảm xúc, đúng văn phong truyện tranh.\n"
-        @"YÊU CẦU QUAN TRỌNG:\n"
-        @"1. `box_2d` là `[ymin, xmin, ymax, xmax]` (tọa độ chuẩn hóa từ 0 đến 1000) bao SÁT phần chữ gốc bên trong bóng thoại, TUYỆT ĐỐI KHÔNG bao gồm đường viền đen của bóng thoại.\n"
-        @"2. Gộp các dòng trong cùng 1 bóng thoại thành 1 mục duy nhất. KHÔNG gộp chữ SFX bên ngoài bóng thoại chung với chữ trong bóng thoại.\n"
-        @"3. Bỏ qua logo/watermark/quảng cáo trang web.\n"
-        @"Chỉ trả về đúng JSON array: [{\"box_2d\": [ymin, xmin, ymax, xmax], \"vi\": \"Bản dịch tiếng Việt\"}]";
+    NSString *systemPrompt = [SMTTranslatorService buildPinnedSystemPromptWithStoryContext:pageCtx.storyContext
+                                                                         wantsContextNotes:pageCtx.wantsContextNotes
+                                                                                  isVision:YES];
 
-    NSString *prov = settings.aiProvider ?: @"teamsoclo";
-    BOOL useOpenAIVision = ![prov isEqualToString:@"gemini"];
-    NSString *normBase = useOpenAIVision ? [SMTTranslatorService normalizeOpenAIBaseURL:[settings activeOpenAIBaseURL]] : @"";
+    NSMutableArray<SMTTextBlock *> *accumulatedBlocks = [NSMutableArray array];
+    NSMutableDictionary *mergedContextNotes = [NSMutableDictionary dictionary];
 
-    NSMutableArray<SMTTextBlock *> *allBlocks = [NSMutableArray array];
-    NSLock *lock = [[NSLock alloc] init];
-    dispatch_group_t grp = dispatch_group_create();
-    __block NSString *firstError = nil;
-
-    for (NSValue *tv in tileRects) {
-        CGRect tileR = [tv CGRectValue];
-        CGImageRef subCG = CGImageCreateWithImageInRect(fullCG, tileR);
-        if (!subCG) continue;
-        NSData *jpg = [SMTTranslatorService resizedJPEGDataForImage:subCG maxEdge:1280.0 quality:0.80];
-        CGImageRelease(subCG);
-        if (!jpg) continue;
-
-        dispatch_group_enter(grp);
-        NSString *b64 = [jpg base64EncodedStringWithOptions:0];
-        NSMutableURLRequest *req = nil;
-
-        if (useOpenAIVision) {
-            NSString *endpoint = [normBase stringByAppendingString:@"/chat/completions"];
-            NSString *vModel = [settings activeModelName];
-            if ([prov isEqualToString:@"grok"] && ([vModel containsString:@"4.20"] || [vModel containsString:@"4.3"])) {
-                vModel = @"grok-4.7";
-            }
-
-            NSString *dataURI = [@"data:image/jpeg;base64," stringByAppendingString:b64];
-            NSMutableDictionary *body = [@{
-                @"model": vModel,
-                @"temperature": @(0.15),
-                @"messages": @[
-                    @{
-                        @"role": @"user",
-                        @"content": @[
-                            @{@"type": @"text", @"text": prompt},
-                            @{@"type": @"image_url", @"image_url": @{@"url": dataURI}}
-                        ]
-                    }
-                ]
-            } mutableCopy];
-            NSString *lowM = vModel.lowercaseString;
-            if ([lowM hasPrefix:@"grok-4.5"] || [lowM hasPrefix:@"grok-4.6"] || [lowM hasPrefix:@"grok-4.7"]) {
-                body[@"reasoning_effort"] = @"low";
-            }
-
-            req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:endpoint]];
-            req.HTTPMethod = @"POST";
-            [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
-            [req setValue:kSMTSafariUserAgent forHTTPHeaderField:@"User-Agent"];
-            [req setValue:[NSString stringWithFormat:@"Bearer %@", [settings activeApiKey]] forHTTPHeaderField:@"Authorization"];
-            req.HTTPBody = [NSJSONSerialization dataWithJSONObject:body options:0 error:nil];
-        } else {
-            NSString *model = settings.geminiModel.length > 0 ? settings.geminiModel : @"gemini-2.5-flash";
-            NSString *encodedKey = [settings.geminiApiKey stringByAddingPercentEncodingWithAllowedCharacters:[NSCharacterSet URLQueryAllowedCharacterSet]];
-            NSString *urlStr = [NSString stringWithFormat:@"https://generativelanguage.googleapis.com/v1beta/models/%@:generateContent?key=%@", model, encodedKey];
-            NSDictionary *body = @{
-                @"contents": @[@{
-                    @"parts": @[
-                        @{@"inline_data": @{@"mime_type": @"image/jpeg", @"data": b64}},
-                        @{@"text": prompt}
-                    ]
-                }],
-                @"safetySettings": [SMTTranslatorService comicSafetySettings],
-                @"generationConfig": @{
-                    @"temperature": @(0.15),
-                    @"responseMimeType": @"application/json"
+    // Process tiles SEQUENTIALLY top-to-bottom so tile N+1 inherits exact pronouns/dialogue from tile N!
+    [self processVisionTileAtIndex:0
+                         tileRects:tileRects
+                         fullImage:image
+                      systemPrompt:systemPrompt
+                       pageContext:pageCtx
+                          settings:settings
+                 accumulatedBlocks:accumulatedBlocks
+                mergedContextNotes:mergedContextNotes
+                        completion:^(NSString * _Nullable firstError) {
+        if (accumulatedBlocks.count == 0 && firstError) {
+            completion(nil, firstError);
+            return;
+        }
+        NSMutableArray<SMTTextBlock *> *deduped = [NSMutableArray array];
+        for (SMTTextBlock *cand in accumulatedBlocks) {
+            BOOL dup = NO;
+            for (SMTTextBlock *kept in deduped) {
+                if ([SMTTranslatorService iouBetweenRect:cand.unionRect andRect:kept.unionRect] > 0.38) {
+                    dup = YES;
+                    break;
                 }
-            };
-            req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:urlStr]];
-            req.HTTPMethod = @"POST";
-            [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
-            [req setValue:kSMTSafariUserAgent forHTTPHeaderField:@"User-Agent"];
-            req.HTTPBody = [NSJSONSerialization dataWithJSONObject:body options:0 error:nil];
+            }
+            if (!dup) [deduped addObject:cand];
         }
 
-        [[_session dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
-            if (err || !data) {
-                [lock lock];
-                if (!firstError) firstError = err.localizedDescription ?: @"Lỗi kết nối AI Vision.";
-                [lock unlock];
-                dispatch_group_leave(grp);
-                return;
-            }
-            id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-            NSString *txt = useOpenAIVision
-                ? [SMTTranslatorService extractOpenAITextFromResponse:json]
-                : [SMTTranslatorService extractGeminiTextFromResponse:json];
-            id parsed = [SMTTranslatorService extractJSONFromText:txt];
-            if (![parsed isKindOfClass:[NSArray class]]) {
-                [lock lock];
-                NSString *apiErr = [SMTTranslatorService extractAPIErrorMessage:json];
-                if (!firstError) firstError = apiErr ?: @"AI Vision không trả về mảng JSON.";
-                [lock unlock];
-                dispatch_group_leave(grp);
-                return;
-            }
+        [[SMTContextStore shared] recordCompletedPage:pageCtx
+                                               blocks:deduped
+                                         contextNotes:mergedContextNotes
+                                    allowAutoLearning:settings.autoLearnStoryContext];
+        completion(deduped, nil);
+    }];
+}
 
-            [lock lock];
-            for (NSDictionary *item in (NSArray *)parsed) {
+- (void)processVisionTileAtIndex:(NSUInteger)tileIdx
+                       tileRects:(NSArray<NSValue *> *)tileRects
+                       fullImage:(UIImage *)fullImage
+                    systemPrompt:(NSString *)systemPrompt
+                     pageContext:(SMTPageTranslationContext *)pageCtx
+                        settings:(SMTSettingsManager *)settings
+               accumulatedBlocks:(NSMutableArray<SMTTextBlock *> *)accumulatedBlocks
+              mergedContextNotes:(NSMutableDictionary *)mergedContextNotes
+                      completion:(void (^)(NSString * _Nullable error))completion {
+    if (tileIdx >= tileRects.count) {
+        completion(nil);
+        return;
+    }
+
+    CGRect tileR = [tileRects[tileIdx] CGRectValue];
+    CGImageRef subCG = CGImageCreateWithImageInRect(fullImage.CGImage, tileR);
+    if (!subCG) {
+        [self processVisionTileAtIndex:tileIdx + 1
+                             tileRects:tileRects
+                             fullImage:fullImage
+                          systemPrompt:systemPrompt
+                           pageContext:pageCtx
+                              settings:settings
+                     accumulatedBlocks:accumulatedBlocks
+                    mergedContextNotes:mergedContextNotes
+                            completion:completion];
+        return;
+    }
+    NSData *jpg = [SMTTranslatorService resizedJPEGDataForImage:subCG maxEdge:1280.0 quality:0.80];
+    CGImageRelease(subCG);
+    if (!jpg) {
+        [self processVisionTileAtIndex:tileIdx + 1
+                             tileRects:tileRects
+                             fullImage:fullImage
+                          systemPrompt:systemPrompt
+                           pageContext:pageCtx
+                              settings:settings
+                     accumulatedBlocks:accumulatedBlocks
+                    mergedContextNotes:mergedContextNotes
+                            completion:completion];
+        return;
+    }
+
+    NSString *tilePageId = (tileRects.count == 1)
+        ? pageCtx.pageId
+        : [NSString stringWithFormat:@"%@_t%lu", pageCtx.pageId, (unsigned long)tileIdx];
+
+    NSMutableString *userPrompt = [NSMutableString stringWithCapacity:512];
+    if (pageCtx.slidingWindowReference.length > 0) {
+        [userPrompt appendString:pageCtx.slidingWindowReference];
+        [userPrompt appendString:@"\n"];
+    }
+    if (accumulatedBlocks.count > 0) {
+        [userPrompt appendString:@"[PHẦN TRÊN CỦA CÙNG TRANG WEBTOON NÀY (CHỈ ĐỌC ĐỂ NỐI MẠCH XƯNG HÔ — KHÔNG LẶP LẠI)]:\n"];
+        NSUInteger startIdx = accumulatedBlocks.count > 6 ? (accumulatedBlocks.count - 6) : 0;
+        for (NSUInteger k = startIdx; k < accumulatedBlocks.count; k++) {
+            SMTTextBlock *prev = accumulatedBlocks[k];
+            [userPrompt appendFormat:@"  • \"%@\" => \"%@\"\n",
+             prev.sourceText.length > 0 ? prev.sourceText : @"(trên)", prev.translatedText ?: @""];
+        }
+        [userPrompt appendString:@"\n"];
+    }
+    [userPrompt appendFormat:@"Hãy định vị khung chữ và dịch ảnh hiện tại. BẮT BUỘC đặt `\"page_id\": \"%@\"` và `bubble_id` có tiền tố `\"%@_b\"`.",
+     tilePageId, tilePageId];
+
+    NSString *b64 = [jpg base64EncodedStringWithOptions:0];
+    NSString *prov = settings.aiProvider ?: @"teamsoclo";
+    BOOL useOpenAIVision = ![prov isEqualToString:@"gemini"];
+    NSMutableURLRequest *req = nil;
+
+    if (useOpenAIVision) {
+        NSString *normBase = [SMTTranslatorService normalizeOpenAIBaseURL:[settings activeOpenAIBaseURL]];
+        NSString *endpoint = [normBase stringByAppendingString:@"/chat/completions"];
+        NSString *vModel = [settings activeModelName];
+        if ([prov isEqualToString:@"grok"] && ([vModel containsString:@"4.20"] || [vModel containsString:@"4.3"])) {
+            vModel = @"grok-4.7";
+        }
+        NSString *dataURI = [@"data:image/jpeg;base64," stringByAppendingString:b64];
+        NSMutableDictionary *body = [@{
+            @"model": vModel,
+            @"temperature": @(0.15),
+            @"messages": @[
+                @{@"role": @"system", @"content": systemPrompt},
+                @{
+                    @"role": @"user",
+                    @"content": @[
+                        @{@"type": @"text", @"text": userPrompt},
+                        @{@"type": @"image_url", @"image_url": @{@"url": dataURI}}
+                    ]
+                }
+            ]
+        } mutableCopy];
+        NSString *lowM = vModel.lowercaseString;
+        if ([lowM hasPrefix:@"grok-4.5"] || [lowM hasPrefix:@"grok-4.6"] || [lowM hasPrefix:@"grok-4.7"]) {
+            body[@"reasoning_effort"] = @"low";
+        }
+
+        req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:endpoint]];
+        req.HTTPMethod = @"POST";
+        [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+        [req setValue:kSMTSafariUserAgent forHTTPHeaderField:@"User-Agent"];
+        [req setValue:[NSString stringWithFormat:@"Bearer %@", [settings activeApiKey]] forHTTPHeaderField:@"Authorization"];
+        req.HTTPBody = [NSJSONSerialization dataWithJSONObject:body options:0 error:nil];
+    } else {
+        NSString *model = settings.geminiModel.length > 0 ? settings.geminiModel : @"gemini-2.5-flash";
+        NSString *encodedKey = [[settings activeApiKey] stringByAddingPercentEncodingWithAllowedCharacters:[NSCharacterSet URLQueryAllowedCharacterSet]];
+        NSString *urlStr = [NSString stringWithFormat:@"https://generativelanguage.googleapis.com/v1beta/models/%@:generateContent?key=%@", model, encodedKey];
+        NSDictionary *body = @{
+            @"systemInstruction": @{
+                @"parts": @[@{@"text": systemPrompt}]
+            },
+            @"contents": @[@{
+                @"role": @"user",
+                @"parts": @[
+                    @{@"inline_data": @{@"mime_type": @"image/jpeg", @"data": b64}},
+                    @{@"text": userPrompt}
+                ]
+            }],
+            @"safetySettings": [SMTTranslatorService comicSafetySettings],
+            @"generationConfig": @{
+                @"temperature": @(0.15),
+                @"responseMimeType": @"application/json"
+            }
+        };
+        req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:urlStr]];
+        req.HTTPMethod = @"POST";
+        [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+        [req setValue:kSMTSafariUserAgent forHTTPHeaderField:@"User-Agent"];
+        req.HTTPBody = [NSJSONSerialization dataWithJSONObject:body options:0 error:nil];
+    }
+
+    [[_session dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+        if (err || !data) {
+            completion(err.localizedDescription ?: @"Lỗi kết nối AI Vision.");
+            return;
+        }
+        id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        NSString *txt = useOpenAIVision
+            ? [SMTTranslatorService extractOpenAITextFromResponse:json]
+            : [SMTTranslatorService extractGeminiTextFromResponse:json];
+        NSDictionary *parsedDict = [SMTTranslatorService extractJSONObjectDictionaryFromText:txt];
+        if (![parsedDict isKindOfClass:[NSDictionary class]]) {
+            NSString *apiErr = [SMTTranslatorService extractAPIErrorMessage:json];
+            completion(apiErr ?: @"AI Vision không trả về JSON Object hợp lệ.");
+            return;
+        }
+
+        NSString *retPageId = [parsedDict[@"page_id"] isKindOfClass:[NSString class]]
+            ? [(NSString *)parsedDict[@"page_id"] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]
+            : @"";
+        if (retPageId.length == 0 || ![retPageId isEqualToString:tilePageId]) {
+            completion([NSString stringWithFormat:@"Lệch page_id trong AI Vision (mong đợi '%@', nhận '%@').", tilePageId, retPageId]);
+            return;
+        }
+
+        NSArray *bubbles = [parsedDict[@"bubbles"] isKindOfClass:[NSArray class]]
+            ? parsedDict[@"bubbles"]
+            : ([parsedDict[@"translations"] isKindOfClass:[NSArray class]] ? parsedDict[@"translations"] : nil);
+        if ([bubbles isKindOfClass:[NSArray class]]) {
+            NSUInteger localCounter = 0;
+            for (NSDictionary *item in bubbles) {
                 if (![item isKindOfClass:[NSDictionary class]]) continue;
                 NSArray *box = item[@"box_2d"];
                 NSString *vi = item[@"vi"];
@@ -844,34 +1260,37 @@ static NSString * const kSMTSafariUserAgent =
 
                 CGRect fullRect = CGRectIntegral(CGRectMake(px, py, pw, ph));
                 SMTTextBlock *blk = [[SMTTextBlock alloc] init];
+                blk.bubbleId = [item[@"bubble_id"] isKindOfClass:[NSString class]]
+                    ? item[@"bubble_id"]
+                    : [NSString stringWithFormat:@"%@_b%lu", tilePageId, (unsigned long)localCounter];
                 blk.unionRect = fullRect;
                 [blk.lineRects addObject:[NSValue valueWithCGRect:fullRect]];
+                blk.sourceText = [item[@"src"] isKindOfClass:[NSString class]] ? item[@"src"] : @"";
                 blk.translatedText = cleanVi;
-                [allBlocks addObject:blk];
+                [accumulatedBlocks addObject:blk];
+                localCounter++;
             }
-            [lock unlock];
-            dispatch_group_leave(grp);
-        }] resume];
-    }
-
-    dispatch_group_notify(grp, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        if (allBlocks.count == 0 && firstError) {
-            completion(nil, firstError);
-            return;
         }
-        NSMutableArray<SMTTextBlock *> *deduped = [NSMutableArray array];
-        for (SMTTextBlock *cand in allBlocks) {
-            BOOL dup = NO;
-            for (SMTTextBlock *kept in deduped) {
-                if ([SMTTranslatorService iouBetweenRect:cand.unionRect andRect:kept.unionRect] > 0.38) {
-                    dup = YES;
-                    break;
+
+        if ([parsedDict[@"context_notes"] isKindOfClass:[NSDictionary class]]) {
+            NSDictionary *cn = parsedDict[@"context_notes"];
+            for (NSString *k in cn) {
+                if (!mergedContextNotes[k]) {
+                    mergedContextNotes[k] = cn[k];
                 }
             }
-            if (!dup) [deduped addObject:cand];
         }
-        completion(deduped, nil);
-    });
+
+        [self processVisionTileAtIndex:tileIdx + 1
+                             tileRects:tileRects
+                             fullImage:fullImage
+                          systemPrompt:systemPrompt
+                           pageContext:pageCtx
+                              settings:settings
+                     accumulatedBlocks:accumulatedBlocks
+                    mergedContextNotes:mergedContextNotes
+                            completion:completion];
+    }] resume];
 }
 
 #pragma mark - API Key Verification & Live Model Discovery
@@ -885,11 +1304,35 @@ static NSString * const kSMTSafariUserAgent =
     }
 
     SMTTextBlock *probe = [[SMTTextBlock alloc] init];
-    probe.sourceText = @"그거 보여줘";
+    probe.bubbleId = @"verify_p0_b0";
+    probe.sourceText = @"잠깐만, 어디 가는 거야?";
+
+    SMTStoryContext *probeStory = [[SMTStoryContext alloc] init];
+    probeStory.comicId = @"verify_probe";
+    probeStory.genre = @"school_slice";
+    probeStory.tone = @"natural_comic";
+
+    SMTPageTranslationContext *probePage = [[SMTPageTranslationContext alloc] init];
+    probePage.comicId = @"verify_probe";
+    probePage.chapterId = @"ch_verify";
+    probePage.pageIndex = 0;
+    probePage.pageId = @"verify_p0";
+    probePage.storyContext = probeStory;
+    probePage.slidingWindowReference = @"";
+    probePage.wantsContextNotes = NO;
+
+    NSString *sysPrompt = [SMTTranslatorService buildPinnedSystemPromptWithStoryContext:probeStory wantsContextNotes:NO isVision:NO];
+    NSString *usrPrompt = [SMTTranslatorService buildUserPromptForBlocks:@[probe] pageContext:probePage];
     NSString *prov = settings.aiProvider ?: @"teamsoclo";
 
     if ([prov isEqualToString:@"gemini"]) {
-        [self translateBlocksWithGemini:@[probe] settings:settings completion:^(BOOL ok, NSString *err) {
+        [self translateBlocksWithGeminiSystemPrompt:sysPrompt
+                                         userPrompt:usrPrompt
+                                     expectedPageId:probePage.pageId
+                                         retryCount:0
+                                             blocks:@[probe]
+                                           settings:settings
+                                         completion:^(BOOL ok, NSDictionary *ctxNotes, NSString *err) {
             if (ok && probe.translatedText.length > 0) {
                 completion(YES, [NSString stringWithFormat:@"Gemini API OK! (%@ → \"%@\")", settings.geminiModel, probe.translatedText]);
             } else {
@@ -905,22 +1348,24 @@ static NSString * const kSMTSafariUserAgent =
     [self translateBlocksWithOpenAIBase:baseURL
                                  apiKey:key
                                   model:model
+                           systemPrompt:sysPrompt
+                             userPrompt:usrPrompt
+                         expectedPageId:probePage.pageId
                          allowReasoning:YES
+                        allowJsonFormat:YES
                              retryCount:0
                                  blocks:@[probe]
-                             completion:^(BOOL ok, NSInteger code, NSString *err) {
+                             completion:^(BOOL ok, NSInteger code, NSDictionary *ctxNotes, NSString *err) {
         if (ok && probe.translatedText.length > 0) {
             completion(YES, [NSString stringWithFormat:@"Kết nối thành công! (%@ → \"%@\")", model, probe.translatedText]);
             return;
         }
 
-        // If 401 on TeamSocLo and key doesn't start with sk-, remind user to redeem CDK -> sk-...
         if (code == 401 && [prov isEqualToString:@"teamsoclo"] && ![key hasPrefix:@"sk-"]) {
             completion(NO, @"Key bị từ chối (401). Lưu ý: Key TeamSocLo phải bắt đầu bằng 'sk-...' — nếu bạn đang cầm mã CDK vừa mua thì hãy đổi CDK sang key sk-... tại https://redeem.teamsoclo.site/ trước nhé!");
             return;
         }
 
-        // If model channel mismatch (e.g. key only supports grok-4.6 or grok-4.5), auto-discover from /v1/models!
         if (code != 401) {
             [self fetchAvailableModelsFromOpenAIBase:baseURL apiKey:key completion:^(NSArray<NSString *> *models, NSString *mErr) {
                 NSString *alt = [SMTTranslatorService pickPreferredModelFromList:models excluding:model];
@@ -928,10 +1373,14 @@ static NSString * const kSMTSafariUserAgent =
                     [self translateBlocksWithOpenAIBase:baseURL
                                                  apiKey:key
                                                   model:alt
+                                           systemPrompt:sysPrompt
+                                             userPrompt:usrPrompt
+                                         expectedPageId:probePage.pageId
                                          allowReasoning:YES
+                                        allowJsonFormat:YES
                                              retryCount:0
                                                  blocks:@[probe]
-                                             completion:^(BOOL ok2, NSInteger code2, NSString *err2) {
+                                             completion:^(BOOL ok2, NSInteger code2, NSDictionary *ctxNotes2, NSString *err2) {
                         if (ok2 && probe.translatedText.length > 0) {
                             completion(YES, [NSString stringWithFormat:@"Thành công với model %@! (Hãy chọn model '%@' rồi bấm Lưu → \"%@\")", alt, alt, probe.translatedText]);
                         } else {

@@ -36,7 +36,22 @@
     fontScale: 1.0,
     autoTranslateOnScroll: false,
     skipOutsideBubbleSFX: false,
+    autoLearnStoryContext: true,
   };
+
+  let storyContext = {
+    comicId: 'default_comic',
+    comicTitle: '',
+    genre: 'auto',
+    lockedDetectedGenre: '',
+    tone: 'auto',
+    lockedDetectedTone: '',
+    userGlossary: '',
+    userPronouns: '',
+    learnedGlossary: [],
+    learnedPronouns: [],
+  };
+  let windowPageCount = 0;
 
   let menuOpen = false;
   let settingsOpen = false;
@@ -45,6 +60,11 @@
   let liveScrollActive = false;
   let batchRunning = false;
   let batchCancelRequested = false;
+
+  // Navigation & Chapter Isolation State
+  let navigationGeneration = 1;
+  let lastObservedHref = location.href;
+  let currentReadingCtx = null;
 
   const queue = [];
   let activeWorkers = 0;
@@ -61,6 +81,149 @@
     'data-echo',
     'data-cfsrc',
   ];
+
+  // ======================== DETERMINISTIC (COMIC_ID, CHAPTER_ID) & PAGE_ID ========================
+
+  function fnv1aHex(str) {
+    let h = 0x811c9dc5;
+    const s = String(str || '');
+    for (let i = 0; i < s.length; i++) {
+      h ^= s.charCodeAt(i);
+      h = Math.imul(h, 0x01000193) >>> 0;
+    }
+    return ('0000000' + h.toString(16)).slice(-6);
+  }
+
+  function normalizeMirrorHost(rawHost) {
+    let h = String(rawHost || 'local').toLowerCase().replace(/^(www\.|m\.)/, '');
+    const dot = h.indexOf('.');
+    if (dot > 3) {
+      const first = h.slice(0, dot).replace(/^([a-z]{4,})\d{1,5}$/, '$1');
+      h = first + h.slice(dot);
+    }
+    return h;
+  }
+
+  function stripEpisodeSuffix(rawTitle) {
+    if (!rawTitle) return '';
+    let s = String(rawTitle).trim();
+    try {
+      s = decodeURIComponent(s);
+    } catch (_) {}
+    // Strip site suffix after | or - if long
+    s = s.split(/\s*[|｜]\s*/)[0].trim();
+    // Strip chapter / episode suffixes across Vietnamese, Korean, Japanese, Chinese, English
+    s = s
+      .replace(/[\s\-_:/]*(?:chap(?:ter)?|ch\.?|ep(?:isode)?|tập|화|제\s*\d+\s*화|第\s*\d+\s*[話话章回节])[\s\-_.]*\d+.*$/i, '')
+      .replace(/[\s\-_]+\d+\s*(?:화|話|话|章|回)?\s*$/i, '')
+      .trim();
+    return s;
+  }
+
+  function deriveReadingContext() {
+    const host = normalizeMirrorHost(location.hostname);
+    const pathname = location.pathname || '/';
+    const params = new URLSearchParams(location.search || '');
+
+    // 1. Derive chapterId strictly unique to this chapter URL
+    const chapQueryKeys = ['no', 'ep', 'episode', 'chapter', 'ch', 'cid', 'chapter_id', 'wr_id'];
+    const keptChapParams = [];
+    for (const k of chapQueryKeys) {
+      if (params.has(k)) keptChapParams.push(`${k}=${params.get(k)}`);
+    }
+    const chapterId = `${host}::${pathname}${keptChapParams.length ? '?' + keptChapParams.join('&') : ''}`;
+
+    // 2. Derive comicTitle & stable comicId shared across all chapters of the same series
+    let rawDocTitle = '';
+    const ogTitle = document.querySelector('meta[property="og:title"]');
+    if (ogTitle && ogTitle.content) rawDocTitle = ogTitle.content;
+    else if (document.title) rawDocTitle = document.title;
+    const cleanSeriesTitle = stripEpisodeSuffix(rawDocTitle).slice(0, 90);
+
+    const seriesParamKeys = ['title_no', 'comic_id', 'manga_id', 'series_id', 'book_id', 'title_id'];
+    let explicitSeriesParam = '';
+    for (const k of seriesParamKeys) {
+      if (params.has(k) && params.get(k)) {
+        explicitSeriesParam = `${k}_${params.get(k)}`;
+        break;
+      }
+    }
+
+    const segs = pathname.split('/').filter(Boolean);
+    let seriesSlug = '';
+    if (explicitSeriesParam) {
+      seriesSlug = explicitSeriesParam;
+    } else if (segs.length >= 3 && /^(manga|comic|webtoon|truyen|truyen-tranh|series|read|title)s?$/i.test(segs[0])) {
+      // If segs[1] is purely a numeric episode ID (like NewToki /webtoon/12345678/title-24화), use stripped title slug!
+      if (/^\d{5,}$/.test(segs[1]) && segs[2]) {
+        seriesSlug = stripEpisodeSuffix(segs[2]) || cleanSeriesTitle || segs[1];
+      } else {
+        seriesSlug = stripEpisodeSuffix(segs[1]) || segs[1];
+      }
+    } else if (segs.length >= 2) {
+      const cand = /^\d{5,}$/.test(segs[1]) ? cleanSeriesTitle : stripEpisodeSuffix(segs[1]);
+      seriesSlug = cand || `${segs[0]}/${segs[1]}`;
+    } else if (segs.length === 1) {
+      seriesSlug = stripEpisodeSuffix(segs[0]) || cleanSeriesTitle || segs[0];
+    } else {
+      seriesSlug = cleanSeriesTitle || 'root';
+    }
+
+    seriesSlug = seriesSlug.toLowerCase().replace(/\s+/g, '-').slice(0, 100) || 'series';
+    const comicId = `${host}::${seriesSlug}`;
+    const chapHash = 'ch' + fnv1aHex(chapterId);
+
+    return {
+      comicId,
+      comicTitle: cleanSeriesTitle || seriesSlug,
+      chapterId,
+      chapHash,
+      sessionKey: `${comicId}||${chapterId}`,
+    };
+  }
+
+  function getActiveReadingContext() {
+    if (!currentReadingCtx || location.href !== lastObservedHref) {
+      currentReadingCtx = deriveReadingContext();
+      lastObservedHref = location.href;
+    }
+    return currentReadingCtx;
+  }
+
+  function handleChapterOrComicNavigationIfNeeded() {
+    if (location.href === lastObservedHref && currentReadingCtx) return;
+    const prevKey = currentReadingCtx ? currentReadingCtx.sessionKey : '';
+    const nextCtx = deriveReadingContext();
+    lastObservedHref = location.href;
+    currentReadingCtx = nextCtx;
+
+    if (prevKey && prevKey !== nextCtx.sessionKey) {
+      // Hard isolate state on SPA chapter/comic transition!
+      navigationGeneration++;
+      batchCancelRequested = true;
+      batchRunning = false;
+      queue.length = 0;
+      trackedElements.clear();
+      showingOriginal = false;
+      updateBatchPill();
+      refreshSettingsFromNative().then(() => {
+        updateUIState();
+        if (liveScrollActive || settings.autoTranslateOnScroll) {
+          setTimeout(() => {
+            if (scanComicPanels(true).length >= 1) {
+              startLiveScrollObserver();
+            }
+          }, 550);
+        }
+      });
+    }
+  }
+
+  window.addEventListener('popstate', handleChapterOrComicNavigationIfNeeded);
+  window.addEventListener('hashchange', handleChapterOrComicNavigationIfNeeded);
+  setInterval(handleChapterOrComicNavigationIfNeeded, 900);
+
+  // ======================== HELPERS & IMAGE DISCOVERY ========================
 
   function cleanKeyInput(raw) {
     if (!raw) return '';
@@ -79,9 +242,27 @@
     return !!(s.geminiApiKey && s.geminiApiKey.length > 0);
   }
 
+  function isAIModeActive() {
+    return settings.engineMode !== 2 && hasActiveKey(settings);
+  }
+
   function resolveImageUrl(img, forceUnlazy) {
     const st = panelState.get(img);
-    if (st && st.origUrl) return st.origUrl;
+    if (st && st.origUrl) {
+      // Guard against SPA websites mutating img.src on a recycled DOM element!
+      const rawAttrSrc = img.getAttribute('src') || '';
+      if (
+        rawAttrSrc === st.translatedDataUrl ||
+        rawAttrSrc === st.origSrcAttr ||
+        rawAttrSrc === st.origUrl ||
+        img.currentSrc === st.origUrl
+      ) {
+        return st.origUrl;
+      }
+      // Recycled <img> detected with brand-new source -> purge stale state!
+      panelState.delete(img);
+      trackedElements.delete(img);
+    }
 
     let lazyCandidate = '';
     for (const attr of LAZY_ATTRS) {
@@ -164,7 +345,9 @@
     return rect.width >= 220 && rect.height >= 220;
   }
 
+  /* Scans all comic panels in top-to-bottom DOM order and stamps deterministic (pageIndex, pageId) */
   function scanComicPanels(forceUnlazy) {
+    const ctx = getActiveReadingContext();
     const found = [];
     const nodes = document.querySelectorAll('img, canvas');
     for (const el of nodes) {
@@ -172,10 +355,41 @@
         resolveImageUrl(el, true);
       }
       if (isLikelyComicPanel(el, forceUnlazy)) {
+        const pageIndex = found.length;
+        let st = panelState.get(el);
+        if (!st) {
+          st = { status: 'idle' };
+          panelState.set(el, st);
+        } else if (st.sessionKey && st.sessionKey !== ctx.sessionKey) {
+          st = { status: 'idle' };
+          panelState.set(el, st);
+        }
+        st.sessionKey = ctx.sessionKey;
+        st.pageIndex = pageIndex;
+        st.pageId = `${ctx.chapHash}_p${pageIndex}`;
         found.push(el);
       }
     }
     return found;
+  }
+
+  function ensurePanelIndexed(el) {
+    const ctx = getActiveReadingContext();
+    let st = panelState.get(el);
+    if (!st || st.sessionKey !== ctx.sessionKey || typeof st.pageIndex !== 'number') {
+      scanComicPanels(false);
+      st = panelState.get(el);
+      if (!st) {
+        st = {
+          status: 'idle',
+          sessionKey: ctx.sessionKey,
+          pageIndex: 0,
+          pageId: `${ctx.chapHash}_p0`,
+        };
+        panelState.set(el, st);
+      }
+    }
+    return st;
   }
 
   async function blobUrlToBase64(blobUrl) {
@@ -304,32 +518,46 @@
     updateUIState();
   }
 
+  /* Enqueues panel while preserving strict ascending page_index order so Sliding Window flows naturally p0 -> p1 -> p2 */
   function enqueuePanel(el, opts = {}) {
     if (!el || !el.isConnected) return false;
-    let st = panelState.get(el);
-    if (!st) {
-      st = { status: 'idle' };
-      panelState.set(el, st);
-    }
+    handleChapterOrComicNavigationIfNeeded();
+    const ctx = getActiveReadingContext();
+    const st = ensurePanelIndexed(el);
+
     if (!opts.forceRefresh && (st.status === 'queued' || st.status === 'working' || st.status === 'done' || st.status === 'notext')) {
       return false;
     }
     st.status = 'queued';
-    const item = { el, forceRefresh: !!opts.forceRefresh, isBatch: !!opts.isBatch };
-    if (opts.priority) {
-      queue.unshift(item);
-    } else {
-      queue.push(item);
-    }
+    const item = {
+      el,
+      forceRefresh: !!opts.forceRefresh,
+      isBatch: !!opts.isBatch,
+      priority: !!opts.priority,
+      navGen: navigationGeneration,
+      comicId: ctx.comicId,
+      comicTitle: ctx.comicTitle,
+      chapterId: ctx.chapterId,
+      pageIndex: st.pageIndex,
+      pageId: st.pageId,
+    };
+
+    queue.push(item);
+    // Sort queue: priority items first, and within each tier strictly ascending by pageIndex!
+    queue.sort((a, b) => {
+      if (a.priority !== b.priority) return a.priority ? -1 : 1;
+      return a.pageIndex - b.pageIndex;
+    });
+
     pumpQueue();
     updateUIState();
     return true;
   }
 
   async function processSingleItem(item) {
-    const { el, forceRefresh, isBatch } = item;
+    const { el, forceRefresh, isBatch, navGen, comicId, comicTitle, chapterId, pageIndex, pageId } = item;
     const st = panelState.get(el) || {};
-    if (!el.isConnected || (isBatch && batchCancelRequested)) {
+    if (!el.isConnected || navGen !== navigationGeneration || (isBatch && batchCancelRequested)) {
       st.status = 'idle';
       return;
     }
@@ -362,6 +590,11 @@
 
       const res = await callNative({
         action: 'translateImage',
+        comicId,
+        comicTitle,
+        chapterId,
+        pageIndex,
+        pageId,
         imageUrl,
         imageBase64,
         pageUrl: location.href,
@@ -370,6 +603,23 @@
       });
 
       setElementSpinner(el, false);
+
+      // Strict isolation & anti-cross-page guard before applying result to DOM!
+      if (navGen !== navigationGeneration || !el.isConnected) {
+        st.status = 'idle';
+        return;
+      }
+      if (res && res.pageId && res.pageId !== pageId) {
+        st.status = 'error';
+        return;
+      }
+      if (el.tagName === 'IMG' && imageUrl) {
+        const currentResolved = resolveImageUrl(el, false);
+        if (currentResolved && currentResolved !== imageUrl) {
+          st.status = 'idle';
+          return;
+        }
+      }
 
       if (res && res.ok) {
         if (res.dataUrl) {
@@ -389,12 +639,11 @@
       setElementSpinner(el, false);
       st.status = 'error';
     } finally {
-      if (isBatch && batchRunning) {
+      if (isBatch && batchRunning && navGen === navigationGeneration) {
         batchDone++;
         updateBatchPill();
-        // Gentle 160ms pacing on large chapters (e.g. 100 panels) to respect TeamSocLo & Google RPM limits
-        if (batchTotal > 20) {
-          await new Promise((r) => setTimeout(r, 160));
+        if (batchTotal > 15) {
+          await new Promise((r) => setTimeout(r, 140));
         }
       }
       updateUIState();
@@ -402,7 +651,10 @@
   }
 
   function pumpQueue() {
-    const maxConc = batchRunning && batchTotal > 20 ? 2 : 3;
+    // In AI mode, maxConc = 1 guarantees sequential page_index progression:
+    // Page k commits its Sliding Window & locked Story Context BEFORE Page k+1 builds its prompt,
+    // and avoids 429 rate-limit bursts! Free Google mode can safely run 2 workers.
+    const maxConc = isAIModeActive() ? 1 : 2;
     while (activeWorkers < maxConc && queue.length > 0) {
       const next = queue.shift();
       activeWorkers++;
@@ -421,14 +673,22 @@
   let mo = null;
 
   function startLiveScrollObserver() {
+    handleChapterOrComicNavigationIfNeeded();
     liveScrollActive = true;
     if (!io) {
       io = new IntersectionObserver(
         (entries) => {
           if (!liveScrollActive || batchRunning) return;
+          const visibleTargets = [];
           for (const entry of entries) {
             if (entry.isIntersecting && isLikelyComicPanel(entry.target, true)) {
-              enqueuePanel(entry.target, { priority: false });
+              visibleTargets.push(entry.target);
+            }
+          }
+          if (visibleTargets.length > 0) {
+            scanComicPanels(false);
+            for (const target of visibleTargets) {
+              enqueuePanel(target, { priority: false });
             }
           }
         },
@@ -452,17 +712,21 @@
     if (!mo) {
       mo = new MutationObserver((mutations) => {
         if (!liveScrollActive || !io) return;
+        let addedAny = false;
         for (const m of mutations) {
           for (const node of m.addedNodes) {
             if (node.nodeType !== 1) continue;
             if (node.tagName === 'IMG' || node.tagName === 'CANVAS') {
               io.observe(node);
+              addedAny = true;
             } else if (node.querySelectorAll) {
               const sub = node.querySelectorAll('img, canvas');
+              if (sub.length > 0) addedAny = true;
               for (const s of sub) io.observe(s);
             }
           }
         }
+        if (addedAny) scanComicPanels(false);
       });
       mo.observe(document.documentElement, { childList: true, subtree: true });
     }
@@ -490,6 +754,7 @@
   }
 
   function startBatchPretranslate() {
+    handleChapterOrComicNavigationIfNeeded();
     if (batchRunning) {
       batchCancelRequested = true;
       batchRunning = false;
@@ -557,6 +822,7 @@
       e.stopPropagation();
       singlePickMode = false;
       document.removeEventListener('click', onDocumentClickCapture, true);
+      scanComicPanels(false);
       showToast('🔄 Đang dịch lại ảnh đã chọn...', 2000);
       enqueuePanel(target, { forceRefresh: true, priority: true });
       updateUIState();
@@ -618,7 +884,7 @@
 
     .menu {
       position: fixed;
-      width: 278px;
+      width: 282px;
       background: rgba(22, 23, 28, 0.95);
       backdrop-filter: blur(18px);
       -webkit-backdrop-filter: blur(18px);
@@ -739,20 +1005,20 @@
     .modal-backdrop {
       position: fixed;
       inset: 0;
-      background: rgba(0,0,0,0.6);
+      background: rgba(0,0,0,0.62);
       backdrop-filter: blur(4px);
       -webkit-backdrop-filter: blur(4px);
       display: none;
       align-items: center;
       justify-content: center;
       pointer-events: auto;
-      padding: 16px;
+      padding: 14px;
     }
     .modal-backdrop.open { display: flex; }
     .modal {
       width: 100%;
-      max-width: 465px;
-      max-height: 88vh;
+      max-width: 480px;
+      max-height: 90vh;
       overflow-y: auto;
       background: #18191E;
       color: #F3F4F6;
@@ -763,17 +1029,23 @@
     }
     .modal h3 { margin: 0 0 14px; font-size: 17px; display: flex; justify-content: space-between; align-items: center; }
     .close-x { background: rgba(255,255,255,0.1); border: none; color: #fff; width: 30px; height: 30px; border-radius: 15px; font-size: 16px; cursor: pointer; }
-    .field { margin-bottom: 12px; }
-    .field label { display: block; font-size: 12.5px; color: #D1D5DB; font-weight: 600; margin-bottom: 5px; }
-    .field select, .field input[type="text"], .field input[type="password"] {
+    .field { margin-bottom: 11px; }
+    .field label { display: block; font-size: 12.3px; color: #D1D5DB; font-weight: 600; margin-bottom: 5px; }
+    .field select, .field input[type="text"], .field input[type="password"], .field textarea {
       width: 100%;
-      padding: 10px 12px;
+      padding: 9px 11px;
       border-radius: 11px;
       border: 1px solid rgba(255,255,255,0.16);
       background: #23252D;
       color: #fff;
-      font-size: 14px;
+      font-size: 13.5px;
       outline: none;
+      font-family: inherit;
+    }
+    .field textarea {
+      resize: vertical;
+      min-height: 54px;
+      line-height: 1.4;
     }
     .provider-box {
       padding: 12px;
@@ -782,14 +1054,35 @@
       border: 1px solid rgba(255,255,255,0.1);
       margin-bottom: 12px;
     }
+    .story-box {
+      padding: 12px;
+      border-radius: 14px;
+      background: rgba(249, 115, 22, 0.08);
+      border: 1px solid rgba(251, 146, 60, 0.34);
+      margin-bottom: 12px;
+    }
+    .learned-box {
+      font-size: 11.3px;
+      color: #A7F3D0;
+      background: rgba(16, 185, 129, 0.10);
+      border: 1px solid rgba(52, 211, 153, 0.25);
+      border-radius: 9px;
+      padding: 7px 9px;
+      margin-top: 5px;
+      line-height: 1.4;
+      max-height: 78px;
+      overflow-y: auto;
+      display: none;
+    }
+    .learned-box.show { display: block; }
     .row { display: flex; gap: 8px; align-items: center; }
     .btn-sm {
-      padding: 9px 12px;
+      padding: 8px 11px;
       border-radius: 10px;
       border: none;
       background: #374151;
       color: #fff;
-      font-size: 12.5px;
+      font-size: 12.2px;
       font-weight: 600;
       cursor: pointer;
       white-space: nowrap;
@@ -807,8 +1100,8 @@
       cursor: pointer;
       margin-top: 6px;
     }
-    .hint { font-size: 11.5px; color: #9CA3AF; margin-top: 5px; line-height: 1.4; }
-    .switch-row { display: flex; justify-content: space-between; align-items: center; padding: 7px 0; gap: 10px; }
+    .hint { font-size: 11.3px; color: #9CA3AF; margin-top: 4px; line-height: 1.38; }
+    .switch-row { display: flex; justify-content: space-between; align-items: center; padding: 6px 0; gap: 10px; }
   `;
 
   const fabEl = document.createElement('div');
@@ -853,7 +1146,7 @@
       <span class="m-sub" id="lblPick">Chọn</span>
     </button>
     <button class="m-btn" id="btnSettings">
-      <span>⚙️ Cài đặt Grok / Sileo Update</span>
+      <span>⚙️ Hồ sơ Truyện / AI / Sileo</span>
       <span class="m-sub">Mở</span>
     </button>
   `;
@@ -882,6 +1175,58 @@
         <div class="row">
           <button class="btn-sm" id="btnOpenSileoPkg" style="flex:1;background:#0D9488;color:#fff;">🚀 Mở gói trong Sileo</button>
           <button class="btn-sm" id="btnAddSileoRepo" style="background:#374151;">➕ Thêm nguồn</button>
+        </div>
+      </div>
+
+      <!-- PINNED STORY CONTEXT BOX -->
+      <div class="story-box">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;gap:6px;">
+          <span style="font-size:13.2px;font-weight:700;color:#FDBA74;">📚 Hồ sơ Bộ truyện (Ghim cố định văn phong)</span>
+          <button class="btn-sm" id="btnResetStoryCtx" style="padding:5px 9px;font-size:11px;background:#7C2D12;">🔄 Reset hồ sơ</button>
+        </div>
+        <div class="hint" id="lblComicScope" style="margin-bottom:9px;color:#FED7AA;">Bộ truyện: Đang nhận diện...</div>
+
+        <div class="field">
+          <label>Thể loại cố định (Genre)</label>
+          <select id="selStoryGenre">
+            <option value="auto">🤖 Tự nhận diện & Khóa cố định từ trang đầu</option>
+            <option value="action_system">⚔️ Hành động / Thăng cấp / Hầm ngục / Hệ thống</option>
+            <option value="murim_cultivation">🏯 Kiếm hiệp / Murim / Tu tiên / Cổ trang</option>
+            <option value="school_slice">🎒 Học đường / Đời thường / Hài hước</option>
+            <option value="romance_drama">💕 Ngôn tình / Lãng mạn / Drama hiện đại</option>
+            <option value="fantasy_isekai">👑 Fantasy / Dị giới / Quý tộc Hoàng gia</option>
+            <option value="thriller_noir">🕵️ Kinh dị / Trinh thám / Tâm lý / Giang hồ</option>
+            <option value="mature_18">🔞 Truyện người lớn 18+ / Tình cảm thân mật</option>
+          </select>
+        </div>
+
+        <div class="field">
+          <label>Văn phong & Độ suồng sã (Tone)</label>
+          <select id="selStoryTone">
+            <option value="auto">🤖 Tự khớp theo thể loại & Khóa cố định</option>
+            <option value="natural_comic">💬 Tự nhiên, gãy gọn chuẩn nhóm dịch truyện</option>
+            <option value="casual_street">🔥 Đời thường, cá tính / suồng sã (Tao-Mày, Ông-Tôi)</option>
+            <option value="archaic_wuxia">📜 Cổ phong / Kiếm hiệp (Ta-Ngươi, Huynh-Đệ, Tại hạ)</option>
+            <option value="polite_emotional">🌸 Nhẹ nhàng, lịch sự, giàu cảm xúc</option>
+            <option value="bold_intimate">💋 Thân mật, táo bạo, tự nhiên (18+)</option>
+          </select>
+        </div>
+
+        <div class="field">
+          <label>Bảng xưng hô cố định (Pronouns — mỗi cặp 1 dòng)</label>
+          <textarea id="txtStoryPronouns" placeholder="Ví dụ:&#10;Nam chính -> Nữ chính: Anh - Em&#10;Hai nam sinh bạn thân: Tao - Mày"></textarea>
+          <div class="learned-box" id="boxLearnedPronouns"></div>
+        </div>
+
+        <div class="field" style="margin-bottom:4px;">
+          <label>Từ điển tên riêng & thuật ngữ (Glossary — mỗi từ 1 dòng)</label>
+          <textarea id="txtStoryGlossary" placeholder="Ví dụ:&#10;성진우 = Sung Jin-Woo&#10;헌터 = Thợ Săn"></textarea>
+          <div class="learned-box" id="boxLearnedGlossary"></div>
+        </div>
+
+        <div class="switch-row" style="padding-bottom:0;">
+          <span style="font-size:12.4px;font-weight:600;color:#FDE68A;">Tự động khóa tên riêng & xưng hô mới gặp trong truyện</span>
+          <input type="checkbox" id="chkAutoLearnCtx" checked style="width:18px;height:18px;" />
         </div>
       </div>
 
@@ -933,9 +1278,9 @@
       <div class="field">
         <label>Ngôn ngữ truyện gốc</label>
         <select id="selLang">
-          <option value="auto">🌐 Tự động (Hàn / Nhật / Trung / Anh)</option>
+          <option value="auto">🌐 Tự động (Hàn / Nhật RTL / Trung / Anh)</option>
           <option value="ko">🇰🇷 Tiếng Hàn (Manhwa / Webtoon)</option>
-          <option value="ja">🇯🇵 Tiếng Nhật (Manga)</option>
+          <option value="ja">🇯🇵 Tiếng Nhật (Manga — Đọc Phải sang Trái)</option>
           <option value="zh">🇨🇳 Tiếng Trung (Manhua)</option>
           <option value="en">🇺🇸 Tiếng Anh (Comic)</option>
         </select>
@@ -947,17 +1292,17 @@
       </div>
 
       <div class="switch-row">
-        <span style="font-size:13.3px;font-weight:600;">CHỮ IN HOA TRUYỆN TRANH</span>
+        <span style="font-size:13.2px;font-weight:600;">CHỮ IN HOA TRUYỆN TRANH</span>
         <input type="checkbox" id="chkUppercase" checked style="width:20px;height:20px;" />
       </div>
 
       <div class="switch-row">
-        <span style="font-size:13.3px;font-weight:600;">Bỏ qua chữ SFX nhỏ nằm ngoài bóng thoại</span>
+        <span style="font-size:13.2px;font-weight:600;">Bỏ qua chữ SFX nhỏ nằm ngoài bóng thoại</span>
         <input type="checkbox" id="chkSkipSFX" style="width:20px;height:20px;" />
       </div>
 
       <div class="switch-row">
-        <span style="font-size:13.3px;font-weight:600;">Tự bật "Vừa lướt vừa dịch" khi qua chap mới</span>
+        <span style="font-size:13.2px;font-weight:600;">Tự bật "Vừa lướt vừa dịch" khi qua chap mới</span>
         <input type="checkbox" id="chkAutoScroll" style="width:20px;height:20px;" />
       </div>
 
@@ -968,7 +1313,7 @@
         </div>
       </div>
 
-      <button class="btn-primary" id="btnSaveSettings">Lưu cài đặt</button>
+      <button class="btn-primary" id="btnSaveSettings">Lưu cài đặt & Hồ sơ truyện</button>
     </div>
   `;
 
@@ -1129,7 +1474,7 @@
     const r = fabEl.getBoundingClientRect();
     const vw = window.innerWidth;
     const vh = window.innerHeight;
-    const menuW = 278;
+    const menuW = 282;
     let left = r.right - menuW;
     if (left < 12) left = 12;
     if (left + menuW > vw - 12) left = vw - menuW - 12;
@@ -1156,7 +1501,7 @@
 
     fabEl.classList.toggle('live', liveScrollActive);
 
-    const activeAI = settings.engineMode !== 2 && hasActiveKey(settings);
+    const activeAI = isAIModeActive();
     let modeLabel = 'FREE';
     if (activeAI) {
       const p = settings.aiProvider === 'teamsoclo' ? 'GROK' : (settings.aiProvider || 'grok').toUpperCase();
@@ -1252,7 +1597,7 @@
     } else {
       showingOriginal = false;
       startLiveScrollObserver();
-      showToast('⚡ Đang dịch tự động khi bạn lướt đọc!');
+      showToast('⚡ Đang dịch tự động theo mạch truyện khi bạn lướt đọc!');
     }
     menuOpen = false;
     updateUIState();
@@ -1263,8 +1608,20 @@
     startBatchPretranslate();
   });
 
-  $('btnRetranslateAll').addEventListener('click', () => {
+  $('btnRetranslateAll').addEventListener('click', async () => {
     menuOpen = false;
+    handleChapterOrComicNavigationIfNeeded();
+    const ctx = getActiveReadingContext();
+    queue.length = 0;
+    try {
+      await callNative({
+        action: 'clearChapterWindow',
+        comicId: ctx.comicId,
+        chapterId: ctx.chapterId,
+        pageUrl: location.href,
+      });
+    } catch (_) {}
+
     resetAllPanelsToOriginalForRetranslate();
     const vh = window.innerHeight || 1024;
     const panels = scanComicPanels(false);
@@ -1276,7 +1633,7 @@
       }
     }
     if (liveScrollActive) startLiveScrollObserver();
-    showToast(`🔄 Đang dịch lại ${count || 'các'} khung hình quanh màn hình bằng cấu hình mới!`);
+    showToast(`🔄 Đang dịch lại ${count || 'các'} trang theo thứ tự mạch truyện!`);
     updateUIState();
   });
 
@@ -1323,6 +1680,25 @@
           lbl.textContent = `✓ Mới nhất (v${up.installed})`;
         }
       }
+    } catch (_) {}
+  });
+
+  $('btnResetStoryCtx').addEventListener('click', async () => {
+    const ctx = getActiveReadingContext();
+    try {
+      const res = await callNative({
+        action: 'resetStoryContext',
+        comicId: ctx.comicId,
+        chapterId: ctx.chapterId,
+        pageUrl: location.href,
+        learnedOnly: false,
+      });
+      if (res && res.storyContext) {
+        storyContext = res.storyContext;
+        windowPageCount = 0;
+        populateStoryContextSubform();
+      }
+      showToast('🔄 Đã reset Hồ sơ & Cửa sổ ngữ cảnh của bộ truyện này!');
     } catch (_) {}
   });
 
@@ -1375,7 +1751,6 @@
     const val = cleanKeyInput(e.target.value);
     draftKeys[activeModalProvider] = val;
 
-    // Auto-route key prefix to the right provider!
     if (val.startsWith('sk-') && (activeModalProvider === 'grok' || activeModalProvider === 'gemini')) {
       draftKeys.teamsoclo = val;
       $('selProvider').value = 'teamsoclo';
@@ -1391,7 +1766,7 @@
     }
 
     if (val.length > 8 && $('selEngine').value === '2') {
-      $('selEngine').value = '0'; // Auto-upgrade from Free -> Hybrid AI
+      $('selEngine').value = '0';
     }
   });
 
@@ -1466,18 +1841,66 @@
   });
 
   $('btnSaveSettings').addEventListener('click', async () => {
+    const ctx = getActiveReadingContext();
     const updated = readSettingsForm();
-    const res = await callNative({ action: 'saveSettings', settings: updated });
+    const storyDraft = readStoryContextForm(ctx);
+    const res = await callNative({
+      action: 'saveSettings',
+      comicId: ctx.comicId,
+      comicTitle: ctx.comicTitle,
+      chapterId: ctx.chapterId,
+      pageUrl: location.href,
+      settings: updated,
+      storyContext: storyDraft,
+    });
     if (res && res.settings) {
       settings = res.settings;
     } else {
       settings = updated;
     }
+    if (res && res.storyContext) {
+      storyContext = res.storyContext;
+    }
     settingsOpen = false;
     modalBackdrop.classList.remove('open');
     updateUIState();
-    showToast('✅ Đã lưu cài đặt! Bấm "🔄 Dịch lại trang" để áp dụng ngay.');
+    showToast('✅ Đã lưu Hồ sơ truyện & Cài đặt! Bấm "🔄 Dịch lại trang" để áp dụng ngay.');
   });
+
+  function populateStoryContextSubform() {
+    const ctx = getActiveReadingContext();
+    const lockedNote =
+      storyContext.genre === 'auto' && storyContext.lockedDetectedGenre
+        ? ` • Đã khóa thể loại: ${storyContext.lockedDetectedGenre}`
+        : '';
+    $('lblComicScope').textContent =
+      `Mã truyện: ${storyContext.comicId || ctx.comicId}${lockedNote} • Cửa sổ chap: ${windowPageCount} trang`;
+
+    $('selStoryGenre').value = storyContext.genre || 'auto';
+    $('selStoryTone').value = storyContext.tone || 'auto';
+    $('txtStoryPronouns').value = storyContext.userPronouns || '';
+    $('txtStoryGlossary').value = storyContext.userGlossary || '';
+
+    const lp = Array.isArray(storyContext.learnedPronouns) ? storyContext.learnedPronouns : [];
+    const boxLP = $('boxLearnedPronouns');
+    if (lp.length > 0) {
+      boxLP.textContent = '🔒 Xưng hô AI đã tự ghim cho truyện này: ' + lp.join(' | ');
+      boxLP.classList.add('show');
+    } else {
+      boxLP.textContent = '';
+      boxLP.classList.remove('show');
+    }
+
+    const lg = Array.isArray(storyContext.learnedGlossary) ? storyContext.learnedGlossary : [];
+    const boxLG = $('boxLearnedGlossary');
+    if (lg.length > 0) {
+      boxLG.textContent = '🔒 Thuật ngữ/Tên riêng AI đã tự ghim: ' + lg.join(' | ');
+      boxLG.classList.add('show');
+    } else {
+      boxLG.textContent = '';
+      boxLG.classList.remove('show');
+    }
+  }
 
   function populateSettingsForm() {
     draftKeys = {
@@ -1500,6 +1923,7 @@
     $('selEngine').value = String(settings.engineMode ?? 2);
     $('selProvider').value = prov;
     syncProviderSubform(prov);
+    populateStoryContextSubform();
 
     $('selLang').value = settings.sourceLanguage || 'auto';
     const fs = settings.fontScale || 1.0;
@@ -1508,6 +1932,17 @@
     $('chkUppercase').checked = settings.uppercaseComicText !== false;
     $('chkSkipSFX').checked = !!settings.skipOutsideBubbleSFX;
     $('chkAutoScroll').checked = !!settings.autoTranslateOnScroll;
+    $('chkAutoLearnCtx').checked = settings.autoLearnStoryContext !== false;
+  }
+
+  function readStoryContextForm(ctx) {
+    return {
+      comicTitle: ctx.comicTitle || '',
+      genre: $('selStoryGenre').value || 'auto',
+      tone: $('selStoryTone').value || 'auto',
+      userPronouns: $('txtStoryPronouns').value.trim(),
+      userGlossary: $('txtStoryGlossary').value.trim(),
+    };
   }
 
   function readSettingsForm() {
@@ -1537,14 +1972,28 @@
       uppercaseComicText: $('chkUppercase').checked,
       skipOutsideBubbleSFX: $('chkSkipSFX').checked,
       autoTranslateOnScroll: $('chkAutoScroll').checked,
+      autoLearnStoryContext: $('chkAutoLearnCtx').checked,
     };
   }
 
   async function refreshSettingsFromNative() {
     try {
-      const res = await callNative({ action: 'getSettings' });
+      const ctx = getActiveReadingContext();
+      const res = await callNative({
+        action: 'getSettings',
+        comicId: ctx.comicId,
+        comicTitle: ctx.comicTitle,
+        chapterId: ctx.chapterId,
+        pageUrl: location.href,
+      });
       if (res && res.settings) {
         settings = res.settings;
+      }
+      if (res && res.storyContext) {
+        storyContext = res.storyContext;
+      }
+      if (res && typeof res.windowPageCount === 'number') {
+        windowPageCount = res.windowPageCount;
       }
       if (res && typeof res.cacheCount === 'number') {
         $('lblCacheInfo').textContent = `Cache ảnh đã dịch: ${res.cacheCount} ảnh`;
