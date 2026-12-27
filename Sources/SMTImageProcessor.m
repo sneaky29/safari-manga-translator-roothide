@@ -192,25 +192,30 @@ static BOOL smt_has_bubble_wall_between(const uint8_t *rgba, int imgW, int imgH,
                                         CGRect botRect, uint8_t rB, uint8_t gB, uint8_t bB) {
     int yStart = (int)CGRectGetMaxY(topRect) + 2;
     int yEnd = (int)CGRectGetMinY(botRect) - 2;
-    if (yEnd - yStart < 4) return NO;
+    if (yEnd - yStart < 3) return NO;
 
-    CGFloat midX = 0.5 * (CGRectGetMidX(topRect) + CGRectGetMidX(botRect));
-    CGFloat span = MIN(topRect.size.width, botRect.size.width) * 0.24;
-    int sampleXs[3] = {
+    CGFloat overL = MAX(CGRectGetMinX(topRect), CGRectGetMinX(botRect));
+    CGFloat overR = MIN(CGRectGetMaxX(topRect), CGRectGetMaxX(botRect));
+    CGFloat midX = (overR > overL + 8.0) ? (0.5 * (overL + overR)) : (0.5 * (CGRectGetMidX(topRect) + CGRectGetMidX(botRect)));
+    CGFloat span = (overR > overL + 12.0) ? ((overR - overL) * 0.36) : (MIN(topRect.size.width, botRect.size.width) * 0.30);
+
+    int sampleXs[5] = {
         MAX(1, MIN(imgW - 2, (int)(midX - span))),
+        MAX(1, MIN(imgW - 2, (int)(midX - span * 0.5))),
         MAX(1, MIN(imgW - 2, (int)midX)),
+        MAX(1, MIN(imgW - 2, (int)(midX + span * 0.5))),
         MAX(1, MIN(imgW - 2, (int)(midX + span)))
     };
 
     int wallRays = 0;
-    for (int k = 0; k < 3; k++) {
+    for (int k = 0; k < 5; k++) {
         int sx = sampleXs[k];
         BOOL hitBorder = NO;
         for (int y = MAX(0, yStart); y <= MIN(imgH - 1, yEnd); y++) {
             const uint8_t *p = rgba + (size_t)y * (size_t)bpr + sx * 4;
             int dA = smt_px_diff(p, rA, gA, bA);
             int dB = smt_px_diff(p, rB, gB, bB);
-            if (dA > 82 && dB > 82) {
+            if (dA > 62 && dB > 62) {
                 hitBorder = YES;
                 break;
             }
@@ -279,7 +284,7 @@ static BOOL smt_has_bubble_wall_between(const uint8_t *rgba, int imgW, int imgH,
 
             for (VNRecognizedTextObservation *obs in req.results) {
                 VNRecognizedText *top = [[obs topCandidates:1] firstObject];
-                if (!top || top.confidence < 0.28) continue;
+                if (!top || top.confidence < 0.22) continue;
                 if ([SMTImageProcessor isNoiseOrWatermark:top.string]) continue;
 
                 CGRect bb = obs.boundingBox;
@@ -287,7 +292,7 @@ static BOOL smt_has_bubble_wall_between(const uint8_t *rgba, int imgW, int imgH,
                 CGFloat py = tileR.origin.y + (1.0 - bb.origin.y - bb.size.height) * tileR.size.height;
                 CGFloat pw = bb.size.width * tileR.size.width;
                 CGFloat ph = bb.size.height * tileR.size.height;
-                if (pw < 8 || ph < 9) continue;
+                if (pw < 5 || ph < 7) continue;
 
                 CGRect lineRect = CGRectIntegral(CGRectMake(px, py, pw, ph));
 
@@ -360,7 +365,7 @@ static BOOL smt_has_bubble_wall_between(const uint8_t *rgba, int imgW, int imgH,
                 CGRect ra = clusters[i].unionRect;
                 CGRect rb = clusters[j].unionRect;
 
-                // 1. Font/line height ratio check (prevents merging dialogue with giant SFX like '두근')
+                // 1. Font/line height ratio check (allows short trailing exclamations like '아...' to merge with Hangul lines, while still rejecting giant SFX)
                 CGFloat avgHA = 0, avgHB = 0;
                 for (SMTOCRLine *l in clusterLines[i]) avgHA += l.rect.size.height;
                 for (SMTOCRLine *l in clusterLines[j]) avgHB += l.rect.size.height;
@@ -369,29 +374,35 @@ static BOOL smt_has_bubble_wall_between(const uint8_t *rgba, int imgW, int imgH,
 
                 CGFloat minLineH = MIN(avgHA, avgHB);
                 CGFloat maxLineH = MAX(avgHA, avgHB);
-                if (maxLineH > minLineH * 1.62) continue;
+                if (maxLineH > minLineH * 2.15) continue;
 
-                // 2. Tight vertical gap relative to the smaller line height
+                // 2. Vertical gap relative to line height
                 CGFloat vGap = 0;
                 if (CGRectGetMaxY(ra) < CGRectGetMinY(rb)) vGap = CGRectGetMinY(rb) - CGRectGetMaxY(ra);
                 else if (CGRectGetMaxY(rb) < CGRectGetMinY(ra)) vGap = CGRectGetMinY(ra) - CGRectGetMaxY(rb);
-                if (vGap > minLineH * 0.90) continue;
+                if (vGap > minLineH * 1.22) continue;
 
-                // 3. Strict horizontal overlap & column center alignment
+                // 3. Horizontal alignment: handles both centered comic lines AND short left/right-aligned trailing lines inside the same bubble!
                 CGFloat overlapX = MIN(CGRectGetMaxX(ra), CGRectGetMaxX(rb)) - MAX(CGRectGetMinX(ra), CGRectGetMinX(rb));
                 CGFloat minW = MIN(ra.size.width, rb.size.width);
                 CGFloat maxW = MAX(ra.size.width, rb.size.width);
                 CGFloat centerDistX = fabs(CGRectGetMidX(ra) - CGRectGetMidX(rb));
 
-                BOOL horizAligned = (overlapX >= minW * 0.30) && (centerDistX <= maxW * 0.44);
+                CGRect widerR = (ra.size.width >= rb.size.width) ? ra : rb;
+                CGRect narrowerR = (ra.size.width >= rb.size.width) ? rb : ra;
+                BOOL containedInParagraphSpan =
+                    (CGRectGetMinX(narrowerR) >= CGRectGetMinX(widerR) - minLineH * 0.75) &&
+                    (CGRectGetMaxX(narrowerR) <= CGRectGetMaxX(widerR) + minLineH * 0.75);
+
+                BOOL horizAligned = ((overlapX >= minW * 0.25) && (centerDistX <= maxW * 0.52)) || containedInParagraphSpan;
                 if (!horizAligned) continue;
 
-                // 4. Local background color compatibility & bubble-outline wall raycast
+                // 4. Local background color compatibility & 5-ray bubble-outline wall check
                 if (rgba) {
                     SMTOCRLine *la = clusterLines[i].lastObject;
                     SMTOCRLine *lb = clusterLines[j].firstObject;
                     int bgDiff = smt_rgb_diff(la.bgR, la.bgG, la.bgB, lb.bgR, lb.bgG, lb.bgB);
-                    if (bgDiff > 52) continue;
+                    if (bgDiff > 46) continue;
 
                     CGRect topR = (CGRectGetMidY(ra) <= CGRectGetMidY(rb)) ? ra : rb;
                     CGRect botR = (CGRectGetMidY(ra) <= CGRectGetMidY(rb)) ? rb : ra;
@@ -548,27 +559,28 @@ static void smt_sort3_int(int *a) {
             }
         }
 
-        SMTRegionStyle repStyle = {255, 255, 255, 0};
-        BOOL gotStyle = NO;
-
+        // Clean all lines of this speech bubble in ONE unified harmonic pass so inter-line punctuation (!, ?, ...)
+        // is 100% erased and adjacent lines never pollute each other's diffusion boundaries!
         NSArray<NSValue *> *rects = blk.lineRects.count > 0 ? blk.lineRects : @[[NSValue valueWithCGRect:ur]];
-        for (NSValue *rv in rects) {
-            CGRect lr = [rv CGRectValue];
-            SMTRegionStyle st = smt_clean_text_region_rgba(rgba,
-                                                           imgW,
-                                                           imgH,
-                                                           bytesPerRow,
-                                                           (int)lr.origin.x,
-                                                           (int)lr.origin.y,
-                                                           (int)lr.size.width,
-                                                           (int)lr.size.height);
-            if (!gotStyle) {
-                repStyle = st;
-                gotStyle = YES;
-            }
+        SMTIntRect *cLineRects = (SMTIntRect *)malloc(sizeof(SMTIntRect) * rects.count);
+        for (NSUInteger ri = 0; ri < rects.count; ri++) {
+            CGRect lr = [rects[ri] CGRectValue];
+            cLineRects[ri].x = (int)lr.origin.x;
+            cLineRects[ri].y = (int)lr.origin.y;
+            cLineRects[ri].w = (int)lr.size.width;
+            cLineRects[ri].h = (int)lr.size.height;
         }
+        SMTIntRect cUnionRect = {(int)ur.origin.x, (int)ur.origin.y, (int)ur.size.width, (int)ur.size.height};
+        SMTRegionStyle repStyle = smt_clean_text_block_rgba(rgba,
+                                                            imgW,
+                                                            imgH,
+                                                            bytesPerRow,
+                                                            cUnionRect,
+                                                            cLineRects,
+                                                            (int)rects.count);
+        free(cLineRects);
 
-        // Multi-row ray probe on the CLEANED image to find true speech-bubble left/right/top/bottom walls!
+        // Multi-row ray probe on the CLEANED image with Symmetry Guard against open/borderless Webtoon bubbles!
         int cx = MAX(3, MIN(imgW - 4, (int)CGRectGetMidX(ur)));
         int cy = MAX(3, MIN(imgH - 4, (int)CGRectGetMidY(ur)));
         int uh = MAX(8, (int)ur.size.height);
@@ -582,12 +594,11 @@ static void smt_sort3_int(int *a) {
 
         int leftWalls[3] = {0}, rightWalls[3] = {0};
         int leftHits = 0, rightHits = 0;
-        int maxProbeX = (int)(imgW * 0.48);
+        int maxProbeX = (int)(imgW * 0.45);
 
         for (int k = 0; k < 3; k++) {
             int sy = sampleYs[k];
             const uint8_t *row = rgba + (size_t)sy * (size_t)bytesPerRow;
-            /* Use local cleaned background at (cx, sy) so two-tone translucent bubbles match their own row color */
             const uint8_t *ref = row + cx * 4;
             int ls = 0;
             while (ls < maxProbeX && (cx - ls) > 4) {
@@ -609,10 +620,33 @@ static void smt_sort3_int(int *a) {
         smt_sort3_int(rightWalls);
         CGFloat bLeft = (CGFloat)leftWalls[1];
         CGFloat bRight = (CGFloat)rightWalls[1];
-        CGFloat bSpanW = bRight - bLeft;
-        BOOL enclosedX = (leftHits >= 2 && rightHits >= 2 && bSpanW >= ur.size.width * 0.85 && bSpanW <= imgW * 0.90);
 
-        // Also probe vertical top/bottom walls of the speech bubble
+        CGFloat origLeft = CGRectGetMinX(ur);
+        CGFloat origRight = CGRectGetMaxX(ur);
+        CGFloat origMidX = CGRectGetMidX(ur);
+        CGFloat leftPad = origLeft - bLeft;
+        CGFloat rightPad = bRight - origRight;
+
+        // Guard against rays stopping inside `ur` or leaking out of an open/borderless Webtoon bubble into page margin!
+        CGFloat maxReasonablePadX = MAX(ur.size.width * 0.72, 72.0);
+        BOOL validWallsX = (leftHits >= 2 && rightHits >= 2 && leftPad >= -3.0 && rightPad >= -3.0);
+        BOOL leakedLeft = (leftPad > maxReasonablePadX);
+        BOOL leakedRight = (rightPad > maxReasonablePadX);
+        if (leakedLeft && !leakedRight && rightPad >= 0) {
+            bLeft = MAX(4.0, origLeft - MIN(maxReasonablePadX, MAX(rightPad * 1.2 + 8.0, 22.0)));
+            leftPad = origLeft - bLeft;
+        } else if (leakedRight && !leakedLeft && leftPad >= 0) {
+            bRight = MIN((CGFloat)imgW - 4.0, origRight + MIN(maxReasonablePadX, MAX(leftPad * 1.2 + 8.0, 22.0)));
+            rightPad = bRight - origRight;
+        }
+
+        CGFloat bSpanW = bRight - bLeft;
+        CGFloat effLPad = MAX(8.0, leftPad);
+        CGFloat effRPad = MAX(8.0, rightPad);
+        BOOL symmetricX = (effLPad / effRPad >= 0.36) && (effLPad / effRPad <= 2.75) && !leakedLeft && !leakedRight;
+        BOOL enclosedX = (validWallsX && bSpanW >= ur.size.width * 0.92 && bSpanW <= imgW * 0.86 && !(leakedLeft && leakedRight));
+
+        // Vertical top/bottom wall probe with Symmetry Guard
         int sampleXs[3] = {
             MAX(3, MIN(imgW - 4, (int)ur.origin.x + uw / 4)),
             cx,
@@ -620,7 +654,7 @@ static void smt_sort3_int(int *a) {
         };
         int topWalls[3] = {0}, botWalls[3] = {0};
         int topHits = 0, botHits = 0;
-        int maxProbeY = MIN((int)(imgH * 0.35), MAX(uh * 2, 360));
+        int maxProbeY = MIN((int)(imgH * 0.28), MAX(uh * 2, 280));
 
         for (int k = 0; k < 3; k++) {
             int sx = sampleXs[k];
@@ -648,28 +682,47 @@ static void smt_sort3_int(int *a) {
         smt_sort3_int(botWalls);
         CGFloat bTop = (CGFloat)topWalls[1];
         CGFloat bBot = (CGFloat)botWalls[1];
+        CGFloat origTop = CGRectGetMinY(ur);
+        CGFloat origBot = CGRectGetMaxY(ur);
+        CGFloat origMidY = CGRectGetMidY(ur);
+        CGFloat topPad = origTop - bTop;
+        CGFloat botPad = bBot - origBot;
+        CGFloat maxReasonablePadY = MAX(ur.size.height * 0.85, 68.0);
+        BOOL symmetricY = (topHits >= 2 && botHits >= 2 && topPad >= -3.0 && botPad >= -3.0 &&
+                           topPad <= maxReasonablePadY && botPad <= maxReasonablePadY &&
+                           (MAX(8.0, topPad) / MAX(8.0, botPad) >= 0.36) &&
+                           (MAX(8.0, topPad) / MAX(8.0, botPad) <= 2.75));
         CGFloat bSpanH = bBot - bTop;
-        BOOL enclosedY = (topHits >= 2 && botHits >= 2 && bSpanH >= ur.size.height * 0.85 && bSpanH <= MAX(ur.size.height * 3.2, 720.0));
 
-        CGFloat anchorCX = (CGFloat)cx;
-        CGFloat targetW = ur.size.width * 1.15;
+        CGFloat anchorCX = origMidX;
+        CGFloat targetW = ur.size.width * 1.18;
         if (enclosedX) {
-            /* Re-anchor toward the true geometric center of the speech bubble so wider Vietnamese never pokes out one side */
-            anchorCX = 0.68 * ((bLeft + bRight) * 0.5) + 0.32 * (CGFloat)cx;
-            CGFloat safeHalfW = MIN(anchorCX - bLeft, bRight - anchorCX) * 0.84;
-            targetW = MAX(MIN(bSpanW * 0.84, ur.size.width * 0.96), safeHalfW * 2.0);
+            if (symmetricX) {
+                CGFloat rawShiftX = 0.45 * (((bLeft + bRight) * 0.5) - origMidX);
+                CGFloat maxAllowedShiftX = MIN(20.0, ur.size.width * 0.18);
+                if (rawShiftX > maxAllowedShiftX) rawShiftX = maxAllowedShiftX;
+                if (rawShiftX < -maxAllowedShiftX) rawShiftX = -maxAllowedShiftX;
+                anchorCX = origMidX + rawShiftX;
+            }
+            CGFloat safeHalfW = MIN(anchorCX - bLeft, bRight - anchorCX) * 0.86;
+            targetW = MAX(ur.size.width * 0.96, MIN(bSpanW * 0.85, safeHalfW * 2.0));
         } else {
-            CGFloat capW = MIN((CGFloat)imgW * 0.82, MAX(ur.size.width * 1.45, ur.size.height * 1.35));
-            targetW = MIN(capW, MAX(ur.size.width * 1.12, 84.0));
+            CGFloat capW = MIN((CGFloat)imgW * 0.80, MAX(ur.size.width * 1.38, ur.size.height * 1.28));
+            targetW = MIN(capW, MAX(ur.size.width * 1.12, 82.0));
         }
 
-        CGFloat anchorCY = (CGFloat)cy;
-        CGFloat targetH = MAX(ur.size.height * 1.35, MIN(targetW * 0.90, ur.size.height * 1.90));
-        if (enclosedY && enclosedX) {
-            anchorCY = 0.52 * ((bTop + bBot) * 0.5) + 0.48 * (CGFloat)cy;
-            CGFloat safeHalfH = MIN(anchorCY - bTop, bBot - anchorCY) * 0.84;
-            if (safeHalfH * 2.0 > ur.size.height * 0.85) {
-                targetH = MIN(bSpanH * 0.84, MAX(ur.size.height * 1.10, safeHalfH * 2.0));
+        CGFloat anchorCY = origMidY;
+        CGFloat targetH = MAX(ur.size.height * 1.25, MIN(targetW * 0.88, ur.size.height * 1.65));
+        if (enclosedX && symmetricY) {
+            CGFloat rawShiftY = 0.40 * (((bTop + bBot) * 0.5) - origMidY);
+            CGFloat maxAllowedShiftY = MIN(16.0, ur.size.height * 0.18);
+            if (rawShiftY > maxAllowedShiftY) rawShiftY = maxAllowedShiftY;
+            if (rawShiftY < -maxAllowedShiftY) rawShiftY = -maxAllowedShiftY;
+            anchorCY = origMidY + rawShiftY;
+
+            CGFloat safeHalfH = MIN(anchorCY - bTop, bBot - anchorCY) * 0.86;
+            if (safeHalfH * 2.0 > ur.size.height * 0.90) {
+                targetH = MIN(bSpanH * 0.85, MAX(ur.size.height * 1.08, safeHalfH * 2.0));
             }
         }
 
@@ -709,6 +762,11 @@ static void smt_sort3_int(int *a) {
         para.alignment = NSTextAlignmentCenter;
         para.lineBreakMode = NSLineBreakByWordWrapping;
 
+        CGFloat *chosenSizes = (CGFloat *)calloc(n, sizeof(CGFloat));
+        CGFloat *drawMaxWs = (CGFloat *)calloc(n, sizeof(CGFloat));
+        CGRect *drawRects = (CGRect *)calloc(n, sizeof(CGRect));
+
+        // Pass 1: Measure initial font size & centered bounding rect for each speech bubble
         for (NSUInteger i = 0; i < n; i++) {
             SMTPreparedBlockLayout lay = layouts[i];
             if (lay.skipBlock) continue;
@@ -717,20 +775,16 @@ static void smt_sort3_int(int *a) {
             CGFloat boxW = lay.maxBubbleW;
             CGFloat boxH = lay.maxBubbleH;
 
-            CGFloat maxFont = MIN(78.0, MAX(22.0, MIN(boxW, boxH) * 0.42));
-            CGFloat minFont = 13.0;
+            CGFloat maxFont = MIN(76.0, MAX(21.0, MIN(boxW, boxH) * 0.40));
+            CGFloat minFont = 12.5;
             CGFloat chosenSize = minFont;
 
             for (CGFloat sz = maxFont; sz >= minFont; sz -= 1.5) {
                 UIFont *f = [self comicFontOfSize:sz];
                 para.lineSpacing = MAX(1.0, sz * 0.08);
-                NSDictionary *attrs = @{
-                    NSFontAttributeName: f,
-                    NSParagraphStyleAttributeName: para
-                };
                 CGRect measured = [txt boundingRectWithSize:CGSizeMake(boxW, CGFLOAT_MAX)
                                                     options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading
-                                                 attributes:attrs
+                                                 attributes:@{NSFontAttributeName: f, NSParagraphStyleAttributeName: para}
                                                     context:nil];
                 if (ceil(measured.size.width) <= boxW + 2.0 && ceil(measured.size.height) <= boxH + 2.0) {
                     chosenSize = sz;
@@ -738,37 +792,27 @@ static void smt_sort3_int(int *a) {
                 }
             }
 
-            chosenSize = MAX(12.0, MIN(82.0, chosenSize * settings.fontScale));
-            // Keep drawMaxW strictly inside speech bubble walls if enclosed!
+            chosenSize = MAX(11.5, MIN(80.0, chosenSize * settings.fontScale));
             CGFloat hardMaxW = lay.enclosedX
                 ? MIN((CGFloat)imgW - 10.0, (lay.bubbleRight - lay.bubbleLeft) * 0.88)
                 : ((CGFloat)imgW - 10.0);
             CGFloat drawMaxW = MIN(hardMaxW, MAX(boxW, boxW * settings.fontScale));
 
-            // If user boosted fontScale > 1.0, shrink slightly if needed so text still doesn't spill outside bubble walls
             if (lay.enclosedX && settings.fontScale > 1.02) {
-                while (chosenSize > 14.0) {
+                while (chosenSize > 13.0) {
                     UIFont *tf = [self comicFontOfSize:chosenSize];
                     para.lineSpacing = MAX(1.0, chosenSize * 0.08);
                     CGRect tb = [txt boundingRectWithSize:CGSizeMake(drawMaxW, CGFLOAT_MAX)
                                                   options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading
                                                attributes:@{NSFontAttributeName: tf, NSParagraphStyleAttributeName: para}
                                                   context:nil];
-                    if (tb.size.width <= hardMaxW && tb.size.height <= boxH * 1.22) break;
+                    if (tb.size.width <= hardMaxW && tb.size.height <= boxH * 1.20) break;
                     chosenSize -= 1.5;
                 }
             }
 
             UIFont *finalFont = [self comicFontOfSize:chosenSize];
             para.lineSpacing = MAX(1.0, chosenSize * 0.08);
-
-            UIColor *fillColor = lay.isDark
-                ? [UIColor whiteColor]
-                : [UIColor colorWithRed:0.07 green:0.07 blue:0.09 alpha:1.0];
-            UIColor *strokeColor = lay.isDark
-                ? [UIColor colorWithRed:0.04 green:0.04 blue:0.06 alpha:1.0]
-                : [UIColor colorWithWhite:1.0 alpha:0.98];
-
             CGRect textBounds = [txt boundingRectWithSize:CGSizeMake(drawMaxW, CGFLOAT_MAX)
                                                   options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading
                                                attributes:@{NSFontAttributeName: finalFont, NSParagraphStyleAttributeName: para}
@@ -779,7 +823,6 @@ static void smt_sort3_int(int *a) {
             CGFloat drawX = lay.anchorCX - tw * 0.5;
             CGFloat drawY = lay.anchorCY - th * 0.5;
 
-            // Clamp inside speech bubble horizontal walls when enclosed, and inside image bounds
             if (lay.enclosedX && (lay.bubbleRight - lay.bubbleLeft) >= tw + 12.0) {
                 CGFloat minBX = lay.bubbleLeft + 6.0;
                 CGFloat maxBX = lay.bubbleRight - 6.0 - tw;
@@ -791,7 +834,89 @@ static void smt_sort3_int(int *a) {
             if (drawY < 4.0) drawY = 4.0;
             if (drawY + th > imgH - 4.0) drawY = MAX(4.0, imgH - 4.0 - th);
 
-            CGRect drawRect = CGRectMake(drawX, drawY, tw, th);
+            chosenSizes[i] = chosenSize;
+            drawMaxWs[i] = drawMaxW;
+            drawRects[i] = CGRectMake(drawX, drawY, tw, th);
+        }
+
+        // Pass 2: Pairwise Anti-Overlap Collision Resolver (prevents adjacent/double bubbles from ever drawing text on top of each other!)
+        for (int pass = 0; pass < 3; pass++) {
+            BOOL hadOverlap = NO;
+            for (NSUInteger i = 0; i < n; i++) {
+                if (layouts[i].skipBlock) continue;
+                for (NSUInteger j = i + 1; j < n; j++) {
+                    if (layouts[j].skipBlock) continue;
+                    CGRect paddedI = CGRectInset(drawRects[i], -3.0, -2.0);
+                    if (!CGRectIntersectsRect(paddedI, drawRects[j])) continue;
+                    hadOverlap = YES;
+
+                    // Shrink font slightly on both colliding blocks first so long Vietnamese phrases compact cleanly
+                    NSUInteger pair[2] = {i, j};
+                    for (int pk = 0; pk < 2; pk++) {
+                        NSUInteger idx = pair[pk];
+                        if (chosenSizes[idx] > 12.0) {
+                            chosenSizes[idx] = MAX(11.5, floor(chosenSizes[idx] * 0.88));
+                            UIFont *sf = [self comicFontOfSize:chosenSizes[idx]];
+                            para.lineSpacing = MAX(1.0, chosenSizes[idx] * 0.08);
+                            CGRect sb = [validBlocks[idx].translatedText boundingRectWithSize:CGSizeMake(drawMaxWs[idx], CGFLOAT_MAX)
+                                                                                      options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading
+                                                                                   attributes:@{NSFontAttributeName: sf, NSParagraphStyleAttributeName: para}
+                                                                                      context:nil];
+                            CGFloat ntw = ceil(sb.size.width) + 4.0;
+                            CGFloat nth = ceil(sb.size.height) + 2.0;
+                            CGFloat ndx = CGRectGetMidX(drawRects[idx]) - ntw * 0.5;
+                            CGFloat ndy = CGRectGetMidY(drawRects[idx]) - nth * 0.5;
+                            drawRects[idx] = CGRectMake(MAX(4.0, MIN((CGFloat)imgW - 4.0 - ntw, ndx)),
+                                                        MAX(4.0, MIN((CGFloat)imgH - 4.0 - nth, ndy)),
+                                                        ntw, nth);
+                        }
+                    }
+
+                    if (!CGRectIntersectsRect(CGRectInset(drawRects[i], -2.0, -2.0), drawRects[j])) continue;
+
+                    CGFloat dyOrig = fabs(CGRectGetMidY(layouts[i].unionRect) - CGRectGetMidY(layouts[j].unionRect));
+                    CGFloat dxOrig = fabs(CGRectGetMidX(layouts[i].unionRect) - CGRectGetMidX(layouts[j].unionRect));
+                    if (dyOrig >= dxOrig * 0.45) {
+                        NSUInteger upper = (CGRectGetMidY(layouts[i].unionRect) <= CGRectGetMidY(layouts[j].unionRect)) ? i : j;
+                        NSUInteger lower = (upper == i) ? j : i;
+                        CGFloat overlapY = (CGRectGetMaxY(drawRects[upper]) + 3.0) - CGRectGetMinY(drawRects[lower]);
+                        if (overlapY > 0) {
+                            drawRects[upper].origin.y = MAX(3.0, drawRects[upper].origin.y - ceil(overlapY * 0.5));
+                            drawRects[lower].origin.y = MIN((CGFloat)imgH - 3.0 - drawRects[lower].size.height,
+                                                            drawRects[lower].origin.y + ceil(overlapY * 0.5));
+                        }
+                    } else {
+                        NSUInteger leftIdx = (CGRectGetMidX(layouts[i].unionRect) <= CGRectGetMidX(layouts[j].unionRect)) ? i : j;
+                        NSUInteger rightIdx = (leftIdx == i) ? j : i;
+                        CGFloat overlapX = (CGRectGetMaxX(drawRects[leftIdx]) + 4.0) - CGRectGetMinX(drawRects[rightIdx]);
+                        if (overlapX > 0) {
+                            drawRects[leftIdx].origin.x = MAX(3.0, drawRects[leftIdx].origin.x - ceil(overlapX * 0.5));
+                            drawRects[rightIdx].origin.x = MIN((CGFloat)imgW - 3.0 - drawRects[rightIdx].size.width,
+                                                               drawRects[rightIdx].origin.x + ceil(overlapX * 0.5));
+                        }
+                    }
+                }
+            }
+            if (!hadOverlap) break;
+        }
+
+        // Pass 3: Render stroke + fill cleanly
+        for (NSUInteger i = 0; i < n; i++) {
+            SMTPreparedBlockLayout lay = layouts[i];
+            if (lay.skipBlock) continue;
+
+            NSString *txt = validBlocks[i].translatedText;
+            CGFloat chosenSize = chosenSizes[i];
+            CGRect drawRect = drawRects[i];
+            UIFont *finalFont = [self comicFontOfSize:chosenSize];
+            para.lineSpacing = MAX(1.0, chosenSize * 0.08);
+
+            UIColor *fillColor = lay.isDark
+                ? [UIColor whiteColor]
+                : [UIColor colorWithRed:0.07 green:0.07 blue:0.09 alpha:1.0];
+            UIColor *strokeColor = lay.isDark
+                ? [UIColor colorWithRed:0.04 green:0.04 blue:0.06 alpha:1.0]
+                : [UIColor colorWithWhite:1.0 alpha:0.98];
             CGFloat strokePct = lay.isDark ? 20.0 : 15.0;
 
             CGContextSaveGState(ctx);
@@ -818,6 +943,10 @@ static void smt_sort3_int(int *a) {
                       context:nil];
             CGContextRestoreGState(ctx);
         }
+
+        free(chosenSizes);
+        free(drawMaxWs);
+        free(drawRects);
     }];
 
     CGImageRelease(cleanedCG);

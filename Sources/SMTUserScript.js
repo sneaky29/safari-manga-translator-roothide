@@ -720,17 +720,24 @@
   }
 
   function pumpQueue() {
-    // Allow 1 chunk worker in AI mode (each chunk already packs up to 5 pages in parallel OCR + 1 LLM call!)
-    // so chunks execute p0..p4 -> p5..p9 with 100% continuous Sliding Window and 5x speed!
-    const maxWorkers = isAIModeActive() ? 1 : 2;
+    // High-throughput parallel chunk workers:
+    // - Cloud AI Batch Pre-translate: 4 concurrent batch workers x 4 pages/chunk = 16 pages downloading/OCR/translating simultaneously!
+    // - Local PC GPU Batch: 2 concurrent workers (overlaps iPad OCR with PC GPU inference without VRAM contention)
+    // - Live Scroll: 2 concurrent workers (instant 1-page first paint, then 3-page lookahead chunks)
+    let maxWorkers = 3;
+    if (isAIModeActive()) {
+      if (settings.preferLocalPC) {
+        maxWorkers = 2;
+      } else {
+        maxWorkers = batchRunning ? 4 : 2;
+      }
+    }
     while (activeWorkers < maxWorkers && queue.length > 0) {
       let maxChunkSize = 1;
       if (settings.engineMode !== 1) {
         if (batchRunning) {
-          // Turbo Batch Pre-translate: pack 5 consecutive pages into 1 single AI call!
-          maxChunkSize = 5;
+          maxChunkSize = 4;
         } else if (!firstVisiblePaintedInSession) {
-          // Fast-First-Paint on Live Scroll: paint the very first visible image immediately (~0.9s), then batch lookaheads!
           maxChunkSize = 1;
         } else {
           maxChunkSize = 3;
@@ -2008,7 +2015,7 @@
     updateKeyCountHint(activeModalProvider);
 
     const firstKey = parseKeyList(val)[0] || '';
-    if (firstKey.startsWith('syb_') && activeModalProvider !== 'sybil' && activeModalProvider !== 'custom') {
+    if ((firstKey.startsWith('syb_') || firstKey.startsWith('hub_')) && activeModalProvider !== 'sybil' && activeModalProvider !== 'custom') {
       draftKeys.sybil = val;
       $('selProvider').value = 'sybil';
       syncProviderSubform('sybil');

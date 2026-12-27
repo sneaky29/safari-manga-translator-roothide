@@ -629,10 +629,25 @@ static NSString *smt_extract_lhs_key(NSString *entry, NSString *sep) {
             }
             for (NSString *cand in candGloss) {
                 if (updatedGloss.count >= kSMTMaxLearnedGlossaryItems) break;
-                NSString *k = smt_extract_lhs_key(cand, @"=");
-                if (k.length >= 2 && ![existingKeys containsObject:k]) {
+                NSRange eqR = [cand rangeOfString:@"="];
+                if (eqR.location == NSNotFound) continue;
+                NSString *lhs = [[cand substringToIndex:eqR.location] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                NSString *rhs = [[cand substringFromIndex:eqR.location + 1] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                NSString *k = lhs.lowercaseString;
+                NSString *vLow = rhs.lowercaseString;
+                // Filter out prompt placeholder echoes ('Từ gốc = Tên Việt'), identical untranslated Hangul, or pure numbers
+                if (k.length < 2 || vLow.length < 2) continue;
+                if ([k isEqualToString:vLow] || [k containsString:@"từ gốc"] || [vLow containsString:@"tên việt"]) continue;
+                BOOL rhsHasHangul = NO;
+                for (NSUInteger ci = 0; ci < rhs.length; ci++) {
+                    unichar uch = [rhs characterAtIndex:ci];
+                    if (uch >= 0xAC00 && uch <= 0xD7AF) { rhsHasHangul = YES; break; }
+                }
+                if (rhsHasHangul) continue;
+
+                if (![existingKeys containsObject:k]) {
                     [existingKeys addObject:k];
-                    [updatedGloss addObject:cand];
+                    [updatedGloss addObject:[NSString stringWithFormat:@"%@ = %@", lhs, rhs]];
                     changedProfile = YES;
                 }
             }

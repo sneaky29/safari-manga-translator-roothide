@@ -219,23 +219,23 @@ static NSString *smt_normalize_multi_key_string(id val) {
         _localPCMacAddress = smt_trim_str(dict[@"localPCMacAddress"]);
     }
 
-    // Smart auto-routing by key prefix (syb_ -> Sybil, sk-or- -> OpenRouter, sk- -> TeamSocLo, xai- -> xAI, AIza -> Gemini)
-    if ([_teamSocloApiKey hasPrefix:@"syb_"] && _sybilApiKey.length == 0) {
+    // Smart auto-routing by key prefix (hub_ / syb_ -> Sybil, sk-or- -> OpenRouter, sk- -> TeamSocLo, xai- -> xAI, AIza -> Gemini)
+    if (([_teamSocloApiKey hasPrefix:@"syb_"] || [_teamSocloApiKey hasPrefix:@"hub_"]) && _sybilApiKey.length == 0) {
         _sybilApiKey = _teamSocloApiKey;
         _teamSocloApiKey = @"";
         _aiProvider = @"sybil";
     }
-    if ([_openRouterApiKey hasPrefix:@"syb_"] && _sybilApiKey.length == 0) {
+    if (([_openRouterApiKey hasPrefix:@"syb_"] || [_openRouterApiKey hasPrefix:@"hub_"]) && _sybilApiKey.length == 0) {
         _sybilApiKey = _openRouterApiKey;
         _openRouterApiKey = @"";
         _aiProvider = @"sybil";
     }
-    if ([_geminiApiKey hasPrefix:@"syb_"] && _sybilApiKey.length == 0) {
+    if (([_geminiApiKey hasPrefix:@"syb_"] || [_geminiApiKey hasPrefix:@"hub_"]) && _sybilApiKey.length == 0) {
         _sybilApiKey = _geminiApiKey;
         _geminiApiKey = @"";
         _aiProvider = @"sybil";
     }
-    if ([_grokApiKey hasPrefix:@"syb_"] && _sybilApiKey.length == 0) {
+    if (([_grokApiKey hasPrefix:@"syb_"] || [_grokApiKey hasPrefix:@"hub_"]) && _sybilApiKey.length == 0) {
         _sybilApiKey = _grokApiKey;
         _grokApiKey = @"";
         _aiProvider = @"sybil";

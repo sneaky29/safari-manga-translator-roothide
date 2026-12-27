@@ -1071,10 +1071,18 @@ static int smt_hex_nibble(char c) {
     }
 
     NSString *lowModel = chosenModel.lowercaseString;
-    BOOL wantsLowReasoning = allowReasoning &&
+    // Disable <think> completely ("none") on DeepSeek V4/V4.1, GLM-5, Qwen3, Ornith so responses arrive in ~0.8s instead of 12s!
+    // Keep "low" for xAI/TeamSocLo Grok 4.5/4.6/4.7 & GPT-5.
+    BOOL wantsNoThinking = allowReasoning &&
+        ([lowModel containsString:@"deepseek-v4"] || [lowModel containsString:@"glm-5"] ||
+         [lowModel containsString:@"qwen3"] || [lowModel containsString:@"ornith"] ||
+         [lowModel containsString:@"nemotron"]);
+    BOOL wantsLowReasoning = allowReasoning && !wantsNoThinking &&
         ([lowModel hasPrefix:@"grok-4.5"] || [lowModel hasPrefix:@"grok-4.6"] || [lowModel hasPrefix:@"grok-4.7"] ||
-         [lowModel hasPrefix:@"gpt-5"] || [lowModel containsString:@"deepseek-v4"] || [lowModel containsString:@"glm-5"]);
-    if (wantsLowReasoning) {
+         [lowModel hasPrefix:@"gpt-5"]);
+    if (wantsNoThinking) {
+        body[@"reasoning_effort"] = @"none";
+    } else if (wantsLowReasoning) {
         body[@"reasoning_effort"] = @"low";
     }
 
@@ -1143,9 +1151,10 @@ static int smt_hex_nibble(char c) {
         NSString *apiErr = [SMTTranslatorService extractAPIErrorMessage:json];
 
         if (code == 400 && apiErr) {
-            if (wantsLowReasoning &&
+            if ((wantsNoThinking || wantsLowReasoning) &&
                 ([apiErr rangeOfString:@"reasoning" options:NSCaseInsensitiveSearch].location != NSNotFound ||
-                 [apiErr rangeOfString:@"Unsupported" options:NSCaseInsensitiveSearch].location != NSNotFound)) {
+                 [apiErr rangeOfString:@"Unsupported" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                 [apiErr rangeOfString:@"none" options:NSCaseInsensitiveSearch].location != NSNotFound)) {
                 [self executeOpenAIBatchAtBase:normalizedBase
                                       provider:providerTag
                                        keyPool:keyPool

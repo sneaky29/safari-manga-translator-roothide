@@ -15,11 +15,15 @@ typedef struct {
     uint8_t is_dark_bg;
 } SMTRegionStyle;
 
+typedef struct {
+    int x;
+    int y;
+    int w;
+    int h;
+} SMTIntRect;
+
 /**
- * Cleans (inpaints) manga/manhwa text glyphs inside [rx, ry, rw, rh] on an RGBA8888 buffer.
- * - Preserves speech bubble borders and panel lines that cross the padded region.
- * - Reconstructs flat, shaded, or gradient backgrounds via harmonic PDE diffusion.
- * - Outputs detected background RGB and dark/light polarity for adaptive comic typesetting.
+ * Cleans a single rectangular text region [rx, ry, rw, rh].
  */
 SMTRegionStyle smt_clean_text_region_rgba(
     uint8_t *rgba,
@@ -30,6 +34,21 @@ SMTRegionStyle smt_clean_text_region_rgba(
     int ry,
     int rw,
     int rh
+);
+
+/**
+ * Cleans an entire multi-line speech bubble block in ONE unified harmonic pass.
+ * - Uses per-line core boxes + inter-line bridges so curved outer bubble borders at the corners of union_rect are 100% preserved,
+ *   while inter-line punctuation (!, ?, ..., ~) and adjacent line strokes never bleed or remain un-erased!
+ */
+SMTRegionStyle smt_clean_text_block_rgba(
+    uint8_t *rgba,
+    int img_w,
+    int img_h,
+    int bytes_per_row,
+    SMTIntRect union_rect,
+    const SMTIntRect *line_rects,
+    int line_count
 );
 
 #ifdef __cplusplus

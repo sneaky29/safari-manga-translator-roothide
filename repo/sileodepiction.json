@@ -48,7 +48,7 @@
         },
         {
           "class": "DepictionMarkdownView",
-          "markdown": "- **Tích hợp sẵn Sybil.com FREE API & DeepSeek V4.1 Flash 1017 Abliterated (v1.5.1):** Điền sẵn cổng `https://api.hub.sybil.com/v1` cùng dàn model 18+ Không Kiểm Duyệt miễn phí (`DeepSeek-V4.1-Flash-1017-abliterated`, `GLM-5.3-Flash-abliterated`, `Qwen3.6-27B-Fable-Uncensored-Heretic`, `Venice Dolphin 24B`), tự nhận diện key `syb_...`.\n- **Turbo Multi-Page Batch (Nhanh gấp 5–6 lần) & Gộp tự động Local PC Wi-Fi + Cloud AI Đa Key:** Gộp 5 trang truyện vào 1 lần gọi AI, hỗ trợ xoay vòng nhiều key và tự ưu tiên Local PC + Wake-on-LAN."
+          "markdown": "- **Tăng tốc Dịch sẵn cả chap nhanh x10–x15 lần (v1.6.0):** Tắt suy nghĩ ngầm `reasoning_effort: none` cho `DeepSeek V4.1 Flash Abliterated` / `GLM-5.3` (trả lời sau ~0.9s thay vì 10s) kết hợp **4 luồng lô song song (16 trang dịch cùng lúc)**.\n- **Triệt tiêu lỗi Đè chữ & Lệch chữ bóng thoại:** Xóa chữ nguyên khối bóng thoại (sạch cả dấu câu `! ? ...` giữa các dòng), khóa đối xứng chống lệch tâm trên bóng thoại Webtoon hở viền, và tích hợp **Bộ giải va chạm khung chữ (Anti-Overlap Collision Resolver)** chống 2 bóng thoại sát nhau đè chữ tuyệt đối."
         }
       ]
     }
