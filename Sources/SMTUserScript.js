@@ -20,7 +20,9 @@
 
   let settings = {
     engineMode: 2,
-    aiProvider: 'teamsoclo',
+    aiProvider: 'sybil',
+    sybilApiKey: '',
+    sybilModel: 'mrfakename/DeepSeek-V4.1-Flash-1017-abliterated',
     teamSocloBaseURL: 'https://gpt.teamsoclo.site/v1',
     teamSocloApiKey: '',
     teamSocloModel: 'grok-4.7',
@@ -246,7 +248,8 @@
 
   function hasActiveKey(s) {
     if (s.preferLocalPC && s.localPCBaseURL && s.localPCBaseURL.trim().length > 0) return true;
-    const prov = s.aiProvider || 'teamsoclo';
+    const prov = s.aiProvider || 'sybil';
+    if (prov === 'sybil') return parseKeyList(s.sybilApiKey).length > 0;
     if (prov === 'teamsoclo') return parseKeyList(s.teamSocloApiKey).length > 0;
     if (prov === 'openrouter') return parseKeyList(s.openRouterApiKey).length > 0;
     if (prov === 'grok') return parseKeyList(s.grokApiKey).length > 0;
@@ -1380,6 +1383,7 @@
       <div class="field">
         <label>Nhà cung cấp Cloud AI (Cách 2 — Chạy mọi lúc kể cả khi tắt PC)</label>
         <select id="selProvider">
+          <option value="sybil">🟣 Sybil.com (FREE 100% — DeepSeek V4.1 Flash Abliterated 18+)</option>
           <option value="gemini">✨ Google Gemini AI (FREE 0đ — Xoay vòng nhiều key AIza...)</option>
           <option value="openrouter">🌐 OpenRouter (FREE 0đ & Model 18+ Không Kiểm Duyệt — sk-or-...)</option>
           <option value="teamsoclo">🔥 Grok API - TeamSocLo (gpt.teamsoclo.site/v1 — Key sk-...)</option>
@@ -1472,6 +1476,15 @@
   const $ = (id) => shadow.getElementById(id);
 
   const PRESET_MODELS = {
+    sybil: [
+      { id: 'mrfakename/DeepSeek-V4.1-Flash-1017-abliterated', label: '🔥 DeepSeek V4.1 Flash 1017 Abliterated (FREE 18+ Không Kiểm Duyệt)' },
+      { id: 'mrfakename/GLM-5.3-Flash-abliterated', label: '🔞 GLM-5.3 Flash Abliterated (FREE 18+ Không Kiểm Duyệt)' },
+      { id: 'DavidAU/Qwen3.6-27B-Fable-Fusion-711-Uncensored-Heretic-NM-DAU-MTP', label: '💋 Qwen 3.6 27B Fable Uncensored Heretic (Văn phong truyện 18+)' },
+      { id: 'huihui-ai/Huihui-Ornith-1.5-35B-A3B-abliterated', label: '⚡ Ornith 1.5 35B Abliterated (FREE Không kiểm duyệt)' },
+      { id: 'dphn/Dolphin-Mistral-24B-Venice-Edition', label: '🐬 Venice Dolphin Mistral 24B (FREE Uncensored)' },
+      { id: 'deepseek-ai/DeepSeek-V4.1-Flash-1214', label: '🚀 DeepSeek V4.1 Flash 1214 (FREE Bản mới siêu nhanh)' },
+      { id: 'nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16', label: '👁️ Nemotron 3.5 Super VL 120B (FREE Hỗ trợ AI Vision)' },
+    ],
     gemini: [
       { id: 'gemini-2.5-flash', label: 'gemini-2.5-flash (Khuyên dùng - Nhanh & chuẩn)' },
       { id: 'gemini-2.5-flash-lite', label: 'gemini-2.5-flash-lite (Siêu tốc, quota cao)' },
@@ -1502,8 +1515,9 @@
     ],
   };
 
-  let draftKeys = { teamsoclo: '', openrouter: '', grok: '', gemini: '', custom: '' };
+  let draftKeys = { sybil: '', teamsoclo: '', openrouter: '', grok: '', gemini: '', custom: '' };
   let draftModels = {
+    sybil: 'mrfakename/DeepSeek-V4.1-Flash-1017-abliterated',
     teamsoclo: 'grok-4.7',
     openrouter: 'deepseek/deepseek-chat-v3-0324:free',
     grok: 'grok-4.20-non-reasoning',
@@ -1546,7 +1560,9 @@
   function updateKeyCountHint(prov) {
     const count = parseKeyList(draftKeys[prov] || '').length;
     const suffix = count > 1 ? ` (Đang nạp ${count} keys xoay vòng)` : (count === 1 ? ' (1 key)' : '');
-    if (prov === 'teamsoclo') {
+    if (prov === 'sybil') {
+      $('lblApiKeyTitle').textContent = 'Sybil.com API Key (syb_...)' + suffix;
+    } else if (prov === 'teamsoclo') {
       $('lblApiKeyTitle').textContent = 'TeamSocLo Grok Key (sk-...)' + suffix;
     } else if (prov === 'openrouter') {
       $('lblApiKeyTitle').textContent = 'OpenRouter Key (sk-or-v1-...)' + suffix;
@@ -1564,7 +1580,11 @@
     const showBase = newProv === 'teamsoclo' || newProv === 'custom';
     $('wrapBaseUrl').style.display = showBase ? 'block' : 'none';
 
-    if (newProv === 'teamsoclo') {
+    if (newProv === 'sybil') {
+      $('inpApiKey').placeholder = 'syb_... (vào sybil.com -> Đăng nhập -> mục API keys -> Create key)';
+      $('lblModelTitle').textContent = 'Model Sybil (FREE 100% đến 1/1 — Có sẵn DeepSeek V4.1 Abliterated 18+)';
+      $('keyTestStatus').textContent = 'Đăng nhập sybil.com -> vào mục API keys tạo key syb_... dán vào đây rồi bấm Test!';
+    } else if (newProv === 'teamsoclo') {
       $('lblBaseUrlTitle').textContent = 'Base URL (Mặc định TeamSocLo)';
       $('inpBaseUrl').value = draftBases.teamsoclo || 'https://gpt.teamsoclo.site/v1';
       $('inpApiKey').placeholder = 'sk-... (có thể dán nhiều key mỗi dòng 1 key)';
@@ -1671,7 +1691,7 @@
     const activeAI = isAIModeActive();
     let modeLabel = 'FREE';
     if (activeAI) {
-      const provMap = { teamsoclo: 'GROK', openrouter: 'OR-18+', gemini: 'GEMINI', grok: 'XAI', custom: 'AI' };
+      const provMap = { sybil: 'SYBIL 18+', teamsoclo: 'GROK', openrouter: 'OR-18+', gemini: 'GEMINI', grok: 'XAI', custom: 'AI' };
       let p = provMap[settings.aiProvider] || 'AI';
       if (settings.preferLocalPC) p = 'PC+' + p;
       modeLabel = settings.engineMode === 1 ? `${p} VIS` : p;
@@ -1988,7 +2008,11 @@
     updateKeyCountHint(activeModalProvider);
 
     const firstKey = parseKeyList(val)[0] || '';
-    if (firstKey.startsWith('sk-or-') && activeModalProvider !== 'openrouter' && activeModalProvider !== 'custom') {
+    if (firstKey.startsWith('syb_') && activeModalProvider !== 'sybil' && activeModalProvider !== 'custom') {
+      draftKeys.sybil = val;
+      $('selProvider').value = 'sybil';
+      syncProviderSubform('sybil');
+    } else if (firstKey.startsWith('sk-or-') && activeModalProvider !== 'openrouter' && activeModalProvider !== 'custom') {
       draftKeys.openrouter = val;
       $('selProvider').value = 'openrouter';
       syncProviderSubform('openrouter');
@@ -2140,6 +2164,7 @@
 
   function populateSettingsForm() {
     draftKeys = {
+      sybil: settings.sybilApiKey || '',
       teamsoclo: settings.teamSocloApiKey || '',
       openrouter: settings.openRouterApiKey || '',
       grok: settings.grokApiKey || '',
@@ -2147,6 +2172,7 @@
       custom: settings.customApiKey || '',
     };
     draftModels = {
+      sybil: settings.sybilModel || 'mrfakename/DeepSeek-V4.1-Flash-1017-abliterated',
       teamsoclo: settings.teamSocloModel || 'grok-4.7',
       openrouter: settings.openRouterModel || 'deepseek/deepseek-chat-v3-0324:free',
       grok: settings.grokModel || 'grok-4.20-non-reasoning',
@@ -2157,7 +2183,7 @@
       teamsoclo: settings.teamSocloBaseURL || 'https://gpt.teamsoclo.site/v1',
       custom: settings.customApiBaseURL || '',
     };
-    const prov = settings.aiProvider || 'teamsoclo';
+    const prov = settings.aiProvider || 'sybil';
     $('selEngine').value = String(settings.engineMode ?? 2);
     $('selProvider').value = prov;
     syncProviderSubform(prov);
@@ -2202,6 +2228,8 @@
     return {
       engineMode: mode,
       aiProvider: activeModalProvider,
+      sybilApiKey: draftKeys.sybil || '',
+      sybilModel: draftModels.sybil || 'mrfakename/DeepSeek-V4.1-Flash-1017-abliterated',
       teamSocloBaseURL: draftBases.teamsoclo || 'https://gpt.teamsoclo.site/v1',
       teamSocloApiKey: draftKeys.teamsoclo || '',
       teamSocloModel: draftModels.teamsoclo || 'grok-4.7',

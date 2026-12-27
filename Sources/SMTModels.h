@@ -22,8 +22,12 @@ typedef NS_ENUM(NSInteger, SMTEngineMode) {
 + (instancetype)temporaryWithDictionary:(NSDictionary *)dict;
 
 @property (nonatomic, assign) SMTEngineMode engineMode;
-/// "teamsoclo", "openrouter", "gemini", "grok", or "custom"
+/// "sybil", "teamsoclo", "openrouter", "gemini", "grok", or "custom"
 @property (nonatomic, copy) NSString *aiProvider;
+
+/// Sybil Free Open-Weight API (https://api.hub.sybil.com/v1 — key: syb_..., model: mrfakename/DeepSeek-V4.1-Flash-1017-abliterated)
+@property (nonatomic, copy) NSString *sybilApiKey;       // Supports single or multiple syb_... keys!
+@property (nonatomic, copy) NSString *sybilModel;
 
 /// TeamSocLo Grok API (https://gpt.teamsoclo.site/v1 — models: grok-4.7, grok-4.6, grok-4.5)
 @property (nonatomic, copy) NSString *teamSocloBaseURL;

@@ -1015,6 +1015,10 @@ static int smt_hex_nibble(char c) {
 + (nullable NSString *)pickPreferredModelFromList:(nullable NSArray<NSString *> *)models excluding:(nullable NSString *)excluded {
     if (models.count == 0) return nil;
     NSArray<NSString *> *preferred = @[
+        @"mrfakename/DeepSeek-V4.1-Flash-1017-abliterated",
+        @"mrfakename/GLM-5.3-Flash-abliterated",
+        @"dphn/Dolphin-Mistral-24B-Venice-Edition",
+        @"deepseek-ai/DeepSeek-V4.1-Flash-1214",
         @"grok-4.7", @"grok-4.6", @"grok-4.5", @"grok-4.20-non-reasoning", @"grok-4.3",
         @"deepseek/deepseek-chat-v3-0324:free", @"deepseek-chat", @"gpt-5.6-sol", @"gpt-astra"
     ];
@@ -1069,7 +1073,7 @@ static int smt_hex_nibble(char c) {
     NSString *lowModel = chosenModel.lowercaseString;
     BOOL wantsLowReasoning = allowReasoning &&
         ([lowModel hasPrefix:@"grok-4.5"] || [lowModel hasPrefix:@"grok-4.6"] || [lowModel hasPrefix:@"grok-4.7"] ||
-         [lowModel hasPrefix:@"gpt-5"]);
+         [lowModel hasPrefix:@"gpt-5"] || [lowModel containsString:@"deepseek-v4"] || [lowModel containsString:@"glm-5"]);
     if (wantsLowReasoning) {
         body[@"reasoning_effort"] = @"low";
     }
@@ -1653,6 +1657,12 @@ static int smt_hex_nibble(char c) {
         if (localPCURL.length == 0 && [prov isEqualToString:@"grok"] && ([vModel containsString:@"4.20"] || [vModel containsString:@"4.3"])) {
             vModel = @"grok-4.7";
         }
+        if (localPCURL.length == 0 && [prov isEqualToString:@"sybil"]) {
+            NSString *lowV = vModel.lowercaseString;
+            if (![lowV containsString:@"vl"] && ![lowV containsString:@"omni"] && ![lowV containsString:@"vision"]) {
+                vModel = @"nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16";
+            }
+        }
         NSString *apiKey = localPCURL.length > 0 ? @"local-pc" : [settings nextRotatedApiKeyForProvider:prov];
 
         NSString *dataURI = [@"data:image/jpeg;base64," stringByAppendingString:b64];
@@ -1914,7 +1924,9 @@ static int smt_hex_nibble(char c) {
             if ([item isKindOfClass:[NSDictionary class]] && [item[@"id"] isKindOfClass:[NSString class]]) {
                 NSString *mid = item[@"id"];
                 NSString *low = mid.lowercaseString;
-                if (![low containsString:@"embed"] && ![low containsString:@"whisper"] && ![low containsString:@"tts"]) {
+                if (![low containsString:@"embed"] && ![low containsString:@"whisper"] && ![low containsString:@"tts"] &&
+                    ![low containsString:@"flux"] && ![low containsString:@"diffusers"] && ![low containsString:@"z-image"] &&
+                    ![low containsString:@"paddleocr"] && ![low containsString:@"dots.ocr"]) {
                     [ids addObject:mid];
                 }
             }
@@ -1925,10 +1937,11 @@ static int smt_hex_nibble(char c) {
 
 - (void)fetchAvailableModelsWithSettings:(SMTSettingsManager *)settings
                               completion:(void (^)(NSArray<NSString *> * _Nullable models, NSString * _Nullable error))completion {
-    NSString *prov = settings.aiProvider ?: @"teamsoclo";
+    NSString *prov = settings.aiProvider ?: @"sybil";
     NSArray<NSString *> *pool = [settings apiKeyPoolForProvider:prov];
     NSString *key = pool.firstObject ?: @"";
-    if (key.length == 0) {
+    // Sybil's /v1/models endpoint is public so users can browse live models even before pasting their syb_ key!
+    if (key.length == 0 && ![prov isEqualToString:@"sybil"]) {
         completion(nil, @"Hãy nhập API Key trước khi tải danh sách Model.");
         return;
     }

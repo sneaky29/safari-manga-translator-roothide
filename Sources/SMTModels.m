@@ -2,6 +2,7 @@
 #import <UIKit/UIKit.h>
 #import <CommonCrypto/CommonDigest.h>
 
+static NSString * const kSMTDefaultSybilBase      = @"https://api.hub.sybil.com/v1";
 static NSString * const kSMTDefaultTeamSocloBase  = @"https://gpt.teamsoclo.site/v1";
 static NSString * const kSMTDefaultOpenRouterBase = @"https://openrouter.ai/api/v1";
 static NSString * const kSMTDefaultXAIBase        = @"https://api.x.ai/v1";
@@ -56,7 +57,9 @@ static NSString * const kSMTPrefsSuiteKey = @"com.sneaky29.safarimangatranslator
     if (self) {
         _rotationCursorByProvider = [NSMutableDictionary dictionary];
         _engineMode = SMTEngineModeFreeGoogle;
-        _aiProvider = @"teamsoclo";
+        _aiProvider = @"sybil";
+        _sybilApiKey = @"";
+        _sybilModel = @"mrfakename/DeepSeek-V4.1-Flash-1017-abliterated";
         _teamSocloBaseURL = kSMTDefaultTeamSocloBase;
         _teamSocloApiKey = @"";
         _teamSocloModel = @"grok-4.7";
@@ -145,10 +148,18 @@ static NSString *smt_normalize_multi_key_string(id val) {
     }
     if ([dict[@"aiProvider"] isKindOfClass:[NSString class]]) {
         NSString *p = smt_trim_str(dict[@"aiProvider"]).lowercaseString;
-        if ([p isEqualToString:@"teamsoclo"] || [p isEqualToString:@"openrouter"] ||
-            [p isEqualToString:@"grok"] || [p isEqualToString:@"gemini"] || [p isEqualToString:@"custom"]) {
+        if ([p isEqualToString:@"sybil"] || [p isEqualToString:@"teamsoclo"] ||
+            [p isEqualToString:@"openrouter"] || [p isEqualToString:@"grok"] ||
+            [p isEqualToString:@"gemini"] || [p isEqualToString:@"custom"]) {
             _aiProvider = p;
         }
+    }
+    if (dict[@"sybilApiKey"] != nil) {
+        _sybilApiKey = smt_normalize_multi_key_string(dict[@"sybilApiKey"]);
+    }
+    if (dict[@"sybilModel"] != nil) {
+        NSString *m = smt_trim_str(dict[@"sybilModel"]);
+        _sybilModel = m.length > 0 ? m : @"mrfakename/DeepSeek-V4.1-Flash-1017-abliterated";
     }
     if (dict[@"teamSocloBaseURL"] != nil) {
         NSString *b = smt_trim_str(dict[@"teamSocloBaseURL"]);
@@ -208,7 +219,37 @@ static NSString *smt_normalize_multi_key_string(id val) {
         _localPCMacAddress = smt_trim_str(dict[@"localPCMacAddress"]);
     }
 
-    // Smart auto-routing by key prefix (sk-or- -> OpenRouter, sk- -> TeamSocLo, xai- -> xAI, AIza -> Gemini)
+    // Smart auto-routing by key prefix (syb_ -> Sybil, sk-or- -> OpenRouter, sk- -> TeamSocLo, xai- -> xAI, AIza -> Gemini)
+    if ([_teamSocloApiKey hasPrefix:@"syb_"] && _sybilApiKey.length == 0) {
+        _sybilApiKey = _teamSocloApiKey;
+        _teamSocloApiKey = @"";
+        _aiProvider = @"sybil";
+    }
+    if ([_openRouterApiKey hasPrefix:@"syb_"] && _sybilApiKey.length == 0) {
+        _sybilApiKey = _openRouterApiKey;
+        _openRouterApiKey = @"";
+        _aiProvider = @"sybil";
+    }
+    if ([_geminiApiKey hasPrefix:@"syb_"] && _sybilApiKey.length == 0) {
+        _sybilApiKey = _geminiApiKey;
+        _geminiApiKey = @"";
+        _aiProvider = @"sybil";
+    }
+    if ([_grokApiKey hasPrefix:@"syb_"] && _sybilApiKey.length == 0) {
+        _sybilApiKey = _grokApiKey;
+        _grokApiKey = @"";
+        _aiProvider = @"sybil";
+    }
+    if ([_sybilApiKey hasPrefix:@"sk-or-"] && _openRouterApiKey.length == 0) {
+        _openRouterApiKey = _sybilApiKey;
+        _sybilApiKey = @"";
+        if ([_aiProvider isEqualToString:@"sybil"]) _aiProvider = @"openrouter";
+    }
+    if ([_sybilApiKey hasPrefix:@"AIza"] && _geminiApiKey.length == 0) {
+        _geminiApiKey = _sybilApiKey;
+        _sybilApiKey = @"";
+        if ([_aiProvider isEqualToString:@"sybil"]) _aiProvider = @"gemini";
+    }
     if ([_teamSocloApiKey hasPrefix:@"sk-or-"] && _openRouterApiKey.length == 0) {
         _openRouterApiKey = _teamSocloApiKey;
         _teamSocloApiKey = @"";
@@ -286,6 +327,7 @@ static NSString *smt_normalize_multi_key_string(id val) {
 }
 
 - (NSArray<NSString *> *)apiKeyPoolUnlockedForProvider:(NSString *)prov {
+    if ([prov isEqualToString:@"sybil"]) return smt_parse_key_pool(_sybilApiKey);
     if ([prov isEqualToString:@"teamsoclo"]) return smt_parse_key_pool(_teamSocloApiKey);
     if ([prov isEqualToString:@"openrouter"]) return smt_parse_key_pool(_openRouterApiKey);
     if ([prov isEqualToString:@"grok"]) return smt_parse_key_pool(_grokApiKey);
@@ -363,7 +405,8 @@ static NSString *smt_normalize_multi_key_string(id val) {
 
 - (NSString *)modelNameForProvider:(NSString *)provider {
     @synchronized (self) {
-        NSString *p = provider ?: _aiProvider ?: @"teamsoclo";
+        NSString *p = provider ?: _aiProvider ?: @"sybil";
+        if ([p isEqualToString:@"sybil"]) return [(_sybilModel.length > 0 ? _sybilModel : @"mrfakename/DeepSeek-V4.1-Flash-1017-abliterated") copy];
         if ([p isEqualToString:@"teamsoclo"]) return [(_teamSocloModel.length > 0 ? _teamSocloModel : @"grok-4.7") copy];
         if ([p isEqualToString:@"openrouter"]) return [(_openRouterModel.length > 0 ? _openRouterModel : @"deepseek/deepseek-chat-v3-0324:free") copy];
         if ([p isEqualToString:@"grok"]) return [(_grokModel.length > 0 ? _grokModel : @"grok-4.20-non-reasoning") copy];
@@ -378,7 +421,10 @@ static NSString *smt_normalize_multi_key_string(id val) {
 
 - (NSString *)openAIBaseURLForProvider:(NSString *)provider {
     @synchronized (self) {
-        NSString *p = provider ?: _aiProvider ?: @"teamsoclo";
+        NSString *p = provider ?: _aiProvider ?: @"sybil";
+        if ([p isEqualToString:@"sybil"]) {
+            return kSMTDefaultSybilBase;
+        }
         if ([p isEqualToString:@"teamsoclo"]) {
             return [(_teamSocloBaseURL.length > 0 ? _teamSocloBaseURL : kSMTDefaultTeamSocloBase) copy];
         }
@@ -401,7 +447,7 @@ static NSString *smt_normalize_multi_key_string(id val) {
 
 - (nullable NSString *)secondaryUncensoredFallbackProviderExcluding:(NSString *)primaryProvider {
     @synchronized (self) {
-        NSArray<NSString *> *candidates = @[@"openrouter", @"teamsoclo", @"grok", @"custom"];
+        NSArray<NSString *> *candidates = @[@"sybil", @"openrouter", @"teamsoclo", @"grok", @"custom"];
         for (NSString *cand in candidates) {
             if ([cand isEqualToString:primaryProvider]) continue;
             if ([self apiKeyPoolUnlockedForProvider:cand].count > 0) {
@@ -426,7 +472,8 @@ static NSString *smt_normalize_multi_key_string(id val) {
 - (void)updateActiveModelThreadSafe:(NSString *)fallbackModel forProvider:(NSString *)provider {
     if (fallbackModel.length == 0) return;
     @synchronized (self) {
-        if ([provider isEqualToString:@"teamsoclo"]) _teamSocloModel = [fallbackModel copy];
+        if ([provider isEqualToString:@"sybil"]) _sybilModel = [fallbackModel copy];
+        else if ([provider isEqualToString:@"teamsoclo"]) _teamSocloModel = [fallbackModel copy];
         else if ([provider isEqualToString:@"openrouter"]) _openRouterModel = [fallbackModel copy];
         else if ([provider isEqualToString:@"grok"]) _grokModel = [fallbackModel copy];
         else if ([provider isEqualToString:@"custom"]) _customModel = [fallbackModel copy];
@@ -445,7 +492,9 @@ static NSString *smt_normalize_multi_key_string(id val) {
 - (NSDictionary *)toDictionaryUnlocked {
     return @{
         @"engineMode": @(_engineMode),
-        @"aiProvider": _aiProvider ?: @"teamsoclo",
+        @"aiProvider": _aiProvider ?: @"sybil",
+        @"sybilApiKey": _sybilApiKey ?: @"",
+        @"sybilModel": _sybilModel ?: @"mrfakename/DeepSeek-V4.1-Flash-1017-abliterated",
         @"teamSocloBaseURL": _teamSocloBaseURL ?: kSMTDefaultTeamSocloBase,
         @"teamSocloApiKey": _teamSocloApiKey ?: @"",
         @"teamSocloModel": _teamSocloModel ?: @"grok-4.7",
