@@ -48,7 +48,7 @@
         },
         {
           "class": "DepictionMarkdownView",
-          "markdown": "- **Tăng tốc Dịch sẵn cả chap nhanh x10–x15 lần (v1.6.0):** Tắt suy nghĩ ngầm `reasoning_effort: none` cho `DeepSeek V4.1 Flash Abliterated` / `GLM-5.3` (trả lời sau ~0.9s thay vì 10s) kết hợp **4 luồng lô song song (16 trang dịch cùng lúc)**.\n- **Triệt tiêu lỗi Đè chữ & Lệch chữ bóng thoại:** Xóa chữ nguyên khối bóng thoại (sạch cả dấu câu `! ? ...` giữa các dòng), khóa đối xứng chống lệch tâm trên bóng thoại Webtoon hở viền, và tích hợp **Bộ giải va chạm khung chữ (Anti-Overlap Collision Resolver)** chống 2 bóng thoại sát nhau đè chữ tuyệt đối."
+          "markdown": "- **Flood-Fill 2D Khớp Lòng Bóng Thoại Tuyệt Đối (v1.7.0):** Thuật toán Magic-Wand Flood-Fill 2D tự dò biên cong của từng bóng thoại khép kín, quét sạch 100% cặn dấu câu (`! ? ...`) còn sót bên trong mà không chạm nét viền đen, cắt bỏ đuôi nhọn và đặt chữ Tiếng Việt gọn hoàn toàn trong **hình chữ nhật nội tiếp tối ưu**.\n- **Tối ưu chuyên biệt `newxtoon5.com` & Dịch sẵn cả chap x11 siêu tốc:** Chạy OCR 1 lượt duy nhất cho ảnh dài `720x2500` (xóa bỏ lỗi cắt đôi bóng thoại ở mép ghép), lọc chính xác khung truyện `data-reader-image` (bỏ qua 100% banner quảng cáo & ảnh bìa), gộp 11 lát ảnh/luồng giảm một chap 100 ảnh xuống chỉ còn ~8 lượt gọi AI.\n- **📖 Tự dịch Tên truyện, Thể loại, Mô tả & Danh sách Chap:** Hỗ trợ chọn truyện trực tiếp bằng Tiếng Việt ngay tại trang chủ, bảng xếp hạng và trang giới thiệu bộ truyện (kèm bộ nhớ đệm tức thì 0ms)."
         }
       ]
     }

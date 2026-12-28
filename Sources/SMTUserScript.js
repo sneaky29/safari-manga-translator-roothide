@@ -45,6 +45,7 @@
     autoTranslateOnScroll: false,
     skipOutsideBubbleSFX: false,
     autoLearnStoryContext: true,
+    autoTranslateTitles: true,
   };
 
   let storyContext = {
@@ -119,8 +120,16 @@
       s = decodeURIComponent(s);
     } catch (_) {}
     s = s.split(/\s*[|｜]\s*/)[0].trim();
+    // Strip trailing site brand after em-dash / en-dash (e.g. "제1화 · 자지러지게 닦아줍니다 — 뉴엑스툰")
+    s = s.replace(/\s+[—–]\s*[^—–]{1,30}$/, '').trim();
+    // Strip leading episode prefix (e.g. "제1화 · ", "10화 - ", "Ep.3 : ")
     s = s
-      .replace(/[\s\-_:/]*(?:chap(?:ter)?|ch\.?|ep(?:isode)?|tập|화|제\s*\d+\s*화|第\s*\d+\s*[話话章回节])[\s\-_.]*\d+.*$/i, '')
+      .replace(/^(?:제\s*)?\d+(?:\.\d+)?\s*(?:화|話|话|장|편|회)\s*[·•:\-|/]+\s*/i, '')
+      .replace(/^(?:chap(?:ter)?|ch\.?|ep(?:isode)?)\s*\d+(?:\.\d+)?\s*[·•:\-|/]+\s*/i, '')
+      .trim();
+    // Strip trailing episode suffix
+    s = s
+      .replace(/[\s\-_:/·•]*(?:chap(?:ter)?|ch\.?|ep(?:isode)?|tập|화|제\s*\d+\s*화|第\s*\d+\s*[話话章回节])[\s\-_.]*\d*.*$/i, '')
       .replace(/[\s\-_]+\d+\s*(?:화|話|话|章|回)?\s*$/i, '')
       .trim();
     return s;
@@ -139,9 +148,15 @@
     const chapterId = `${host}::${pathname}${keptChapParams.length ? '?' + keptChapParams.join('&') : ''}`;
 
     let rawDocTitle = '';
+    const domSeriesH1 = document.querySelector('h1#comic-title');
     const ogTitle = document.querySelector('meta[property="og:title"]');
-    if (ogTitle && ogTitle.content) rawDocTitle = ogTitle.content;
-    else if (document.title) rawDocTitle = document.title;
+    if (domSeriesH1 && domSeriesH1.textContent && domSeriesH1.textContent.trim()) {
+      rawDocTitle = (domSeriesH1.dataset && domSeriesH1.dataset.smtOrigText) || domSeriesH1.textContent.trim();
+    } else if (ogTitle && ogTitle.content) {
+      rawDocTitle = ogTitle.content;
+    } else if (document.title) {
+      rawDocTitle = document.title;
+    }
     const cleanSeriesTitle = stripEpisodeSuffix(rawDocTitle).slice(0, 90);
 
     const seriesParamKeys = ['title_no', 'comic_id', 'manga_id', 'series_id', 'book_id', 'title_id'];
@@ -157,9 +172,14 @@
     let seriesSlug = '';
     if (explicitSeriesParam) {
       seriesSlug = explicitSeriesParam;
-    } else if (segs.length >= 3 && /^(manga|comic|webtoon|truyen|truyen-tranh|series|read|title)s?$/i.test(segs[0])) {
-      if (/^\d{5,}$/.test(segs[1]) && segs[2]) {
-        seriesSlug = stripEpisodeSuffix(segs[2]) || cleanSeriesTitle || segs[1];
+    } else if (segs.length >= 2 && /^(manga|comic|webtoon|truyen|truyen-tranh|series|read|title)s?$/i.test(segs[0])) {
+      // Handle /comics/<seriesId>/chapters/<chapId> and /comics/<seriesId> consistently (e.g. newxtoon5.com)
+      if (segs.length >= 3 && /^(chapters?|episodes?|ep|ch|view|viewer|read)$/i.test(segs[2])) {
+        seriesSlug = /^\d+$/.test(segs[1]) ? `comic_${segs[1]}` : (stripEpisodeSuffix(segs[1]) || segs[1]);
+      } else if (segs.length === 2 && /^\d+$/.test(segs[1])) {
+        seriesSlug = `comic_${segs[1]}`;
+      } else if (segs.length >= 3 && /^\d{5,}$/.test(segs[1]) && segs[2]) {
+        seriesSlug = stripEpisodeSuffix(segs[2]) || cleanSeriesTitle || `comic_${segs[1]}`;
       } else {
         seriesSlug = stripEpisodeSuffix(segs[1]) || segs[1];
       }
@@ -211,12 +231,15 @@
       updateBatchPill();
       refreshSettingsFromNative().then(() => {
         updateUIState();
+        if (settings.autoTranslateTitles !== false) {
+          scheduleAutoTitleTranslation(260);
+        }
         if (liveScrollActive || settings.autoTranslateOnScroll) {
           setTimeout(() => {
-            if (scanComicPanels(true).length >= 1) {
+            if (scanComicPanels(true).length >= 2) {
               startLiveScrollObserver();
             }
-          }, 550);
+          }, 480);
         }
       });
     }
@@ -326,7 +349,53 @@
     return '';
   }
 
-  function isLikelyComicPanel(el, allowUnloadedLazy) {
+  const EXPLICIT_READER_PANEL_SELECTOR = [
+    'img[data-reader-image]',
+    'img.reader-page',
+    '#toon_content_imgs img',
+    '#bo_v_con img',
+    '.view-padding img',
+    '.reading-content img',
+    '.chapter-content img',
+    '.viewer-imgs img',
+    '.wt_viewer img',
+  ].join(', ');
+
+  let lastKnownChapterPanelCount = 0;
+
+  function isBrowseOnlyPageOnKnownHost() {
+    const host = normalizeMirrorHost(location.hostname);
+    const path = location.pathname || '/';
+    // On newxtoon*.com, chapter reader URLs always contain /chapters/<id>; browse/home/series pages never contain reader panels!
+    if (host.includes('newxtoon')) {
+      return !/\/chapters\/\d+/i.test(path) && !document.querySelector('img[data-reader-image], img.reader-page');
+    }
+    return false;
+  }
+
+  function isExcludedCoverOrAdElement(el, url) {
+    if (!el) return true;
+    const clsAndId = ((el.className || '') + ' ' + (el.id || '')).toLowerCase();
+    if (/\b(cover-image|mobile-comic-cover|comic-cover|cover-thumb|avatar|logo|icon|banner|ads?|ad-img|emoji|button|badge)\b/.test(clsAndId)) {
+      return true;
+    }
+    if (el.hasAttribute && (el.hasAttribute('data-cover-ad') || el.hasAttribute('data-ad-click'))) {
+      return true;
+    }
+    const alt = (el.getAttribute && el.getAttribute('alt')) || '';
+    if (alt && /(?:광고|\b표지$)/.test(alt)) {
+      return true;
+    }
+    if (url && /\/(?:ads|banners?|comics\/covers|platforms\/logos|avatars?)\//i.test(url)) {
+      return true;
+    }
+    if (el.closest && el.closest('[data-cover-ad], [data-ad-click], a.comic-link, .cover-shell, header, nav, footer')) {
+      return true;
+    }
+    return false;
+  }
+
+  function isLikelyComicPanel(el, allowUnloadedLazy, isExplicitReaderNode) {
     if (!el || !el.isConnected) return false;
     const tag = el.tagName;
     if (tag !== 'IMG' && tag !== 'CANVAS') return false;
@@ -343,8 +412,10 @@
 
     const url = resolveImageUrl(el, false);
     if (!url || /\.svg(\?|$)/i.test(url)) return false;
-    if (/avatar|logo|icon|banner|ads|emoji|button|badge/i.test(el.className + ' ' + el.id)) {
-      if ((el.naturalWidth || rect.width) < 380) return false;
+    if (isExcludedCoverOrAdElement(el, url)) return false;
+
+    if (isExplicitReaderNode) {
+      return true;
     }
 
     const nw = el.naturalWidth || 0;
@@ -353,6 +424,9 @@
     if (nw > 0 && nh > 0 && (nw < 180 || nh < 140)) return false;
 
     if (allowUnloadedLazy) {
+      if (el.getAttribute('loading') === 'lazy' && (rect.width >= 180 || el.width >= 200)) {
+        return true;
+      }
       for (const attr of LAZY_ATTRS) {
         if (el.getAttribute(attr)) {
           if (rect.width >= 180 || el.width >= 200 || rect.width === 0) return true;
@@ -363,14 +437,25 @@
   }
 
   function scanComicPanels(forceUnlazy) {
+    if (isBrowseOnlyPageOnKnownHost()) {
+      lastKnownChapterPanelCount = 0;
+      return [];
+    }
     const ctx = getActiveReadingContext();
     const found = [];
-    const nodes = document.querySelectorAll('img, canvas');
+    const explicitNodes = document.querySelectorAll(EXPLICIT_READER_PANEL_SELECTOR);
+    const useExplicit = explicitNodes.length >= 2;
+    const nodes = useExplicit ? explicitNodes : document.querySelectorAll('img, canvas');
+
     for (const el of nodes) {
       if (forceUnlazy && el.tagName === 'IMG') {
+        if (el.getAttribute('loading') === 'lazy') {
+          el.setAttribute('loading', 'eager');
+        }
+        el.decoding = 'async';
         resolveImageUrl(el, true);
       }
-      if (isLikelyComicPanel(el, forceUnlazy)) {
+      if (isLikelyComicPanel(el, forceUnlazy, useExplicit)) {
         const pageIndex = found.length;
         let st = panelState.get(el);
         if (!st) {
@@ -386,6 +471,7 @@
         found.push(el);
       }
     }
+    lastKnownChapterPanelCount = found.length;
     return found;
   }
 
@@ -499,6 +585,7 @@
 
   function toggleShowOriginal(showOrig) {
     showingOriginal = showOrig;
+    toggleTranslatedTitlesOriginal(showOrig);
     for (const el of trackedElements) {
       if (!el.isConnected) continue;
       const st = panelState.get(el);
@@ -720,27 +807,36 @@
   }
 
   function pumpQueue() {
-    // High-throughput parallel chunk workers:
-    // - Cloud AI Batch Pre-translate: 4 concurrent batch workers x 4 pages/chunk = 16 pages downloading/OCR/translating simultaneously!
-    // - Local PC GPU Batch: 2 concurrent workers (overlaps iPad OCR with PC GPU inference without VRAM contention)
-    // - Live Scroll: 2 concurrent workers (instant 1-page first paint, then 3-page lookahead chunks)
+    // Super-Batch Adaptive Pipeline:
+    // - Multi-slice Webtoons (e.g. newxtoon5.com 80-120 slices where ~60% of slices are pure art):
+    //   packs 10-12 consecutive slices per worker (3 workers = 30-36 slices downloading & running single-pass OCR concurrently!),
+    //   automatically condensing the 4-5 text-bearing slices into ONE fast LLM call (~8 LLM calls for a 100-slice chapter!).
+    // - Local PC GPU Batch: 2 concurrent workers x 8 slices to saturate RTX 3060 Ti without VRAM queueing.
+    const isMultiSliceWebtoon = lastKnownChapterPanelCount >= 28;
     let maxWorkers = 3;
     if (isAIModeActive()) {
       if (settings.preferLocalPC) {
         maxWorkers = 2;
       } else {
-        maxWorkers = batchRunning ? 4 : 2;
+        maxWorkers = batchRunning ? 3 : 2;
       }
+    } else {
+      maxWorkers = batchRunning ? 4 : 2;
     }
+
     while (activeWorkers < maxWorkers && queue.length > 0) {
       let maxChunkSize = 1;
       if (settings.engineMode !== 1) {
         if (batchRunning) {
-          maxChunkSize = 4;
+          if (settings.preferLocalPC && isAIModeActive()) {
+            maxChunkSize = isMultiSliceWebtoon ? 8 : 4;
+          } else {
+            maxChunkSize = isMultiSliceWebtoon ? 11 : 5;
+          }
         } else if (!firstVisiblePaintedInSession) {
-          maxChunkSize = 1;
+          maxChunkSize = isMultiSliceWebtoon ? 2 : 1;
         } else {
-          maxChunkSize = 3;
+          maxChunkSize = isMultiSliceWebtoon ? 6 : 3;
         }
       }
 
@@ -773,6 +869,13 @@
 
   function startLiveScrollObserver() {
     handleChapterOrComicNavigationIfNeeded();
+    const panels = scanComicPanels(false);
+    if (panels.length === 0) {
+      if (isBrowseOnlyPageOnKnownHost()) {
+        translatePageComicTitles({ manual: true });
+      }
+      return;
+    }
     liveScrollActive = true;
     if (!io) {
       io = new IntersectionObserver(
@@ -780,7 +883,7 @@
           if (!liveScrollActive || batchRunning) return;
           const visibleTargets = [];
           for (const entry of entries) {
-            if (entry.isIntersecting && isLikelyComicPanel(entry.target, true)) {
+            if (entry.isIntersecting && isLikelyComicPanel(entry.target, true, entry.target.hasAttribute && entry.target.hasAttribute('data-reader-image'))) {
               visibleTargets.push(entry.target);
             }
           }
@@ -792,11 +895,10 @@
             pumpQueue();
           }
         },
-        { root: null, rootMargin: '800px 0px 2400px 0px', threshold: 0.01 }
+        { root: null, rootMargin: '1000px 0px 3600px 0px', threshold: 0.01 }
       );
     }
 
-    const panels = scanComicPanels(false);
     for (const p of panels) io.observe(p);
 
     if (!batchRunning) {
@@ -874,7 +976,10 @@
 
     const panels = scanComicPanels(true);
     if (panels.length === 0) {
-      showToast('Không tìm thấy trang truyện nào trên trang này.', 2800);
+      showToast('📖 Trang chọn truyện — Đang dịch tiêu đề & mô tả truyện sang Tiếng Việt...', 2800);
+      menuOpen = false;
+      updateUIState();
+      translatePageComicTitles({ manual: true });
       return;
     }
 
@@ -929,6 +1034,447 @@
       enqueuePanel(target, { forceRefresh: true, priority: true });
       updateUIState();
     }
+  }
+
+  // ======================== COMIC TITLE, GENRE, SYNOPSIS & CHAPTER LIST TRANSLATOR ========================
+
+  const TITLE_CACHE_STORAGE_KEY = 'smt_vi_title_cache_v1';
+  const titleTranslationCache = new Map();
+  const translatedTitleElements = new Set();
+  let titlesTranslating = false;
+  let autoTitleTimer = null;
+  let titleMutationObserver = null;
+
+  (function loadPersistedTitleCache() {
+    try {
+      const raw = localStorage.getItem(TITLE_CACHE_STORAGE_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object') {
+        for (const [k, v] of Object.entries(parsed)) {
+          if (k && typeof v === 'string' && v.trim()) {
+            titleTranslationCache.set(k, v);
+          }
+        }
+      }
+    } catch (_) {}
+  })();
+
+  function persistTitleCache() {
+    try {
+      const entries = Array.from(titleTranslationCache.entries());
+      const trimmed = entries.length > 1400 ? entries.slice(entries.length - 1200) : entries;
+      const obj = {};
+      for (const [k, v] of trimmed) obj[k] = v;
+      localStorage.setItem(TITLE_CACHE_STORAGE_KEY, JSON.stringify(obj));
+    } catch (_) {}
+  }
+
+  const STATIC_UI_TERM_MAP = {
+    '전체': 'Tất cả',
+    '일반': 'Truyện thường',
+    '일반만화': 'Truyện thường',
+    '성인': '18+ Người lớn',
+    '성인만화': 'Truyện 18+',
+    '웹툰': 'Webtoon',
+    '만화': 'Manga/Truyện',
+    '완결': 'Hoàn thành',
+    '완결만화': 'Đã hoàn thành',
+    '연재중': 'Đang ra',
+    '연재': 'Đang ra',
+    '인기': 'Phổ biến',
+    '최신': 'Mới cập nhật',
+    '최신순': 'Mới nhất',
+    '인기순': 'Phổ biến nhất',
+    '조회순': 'Lượt xem',
+    '추천': 'Đề cử',
+    '랭킹': 'BXH',
+    '포인트 랭킹': 'BXH Điểm',
+    '북마크': 'Đánh dấu',
+    '검색': 'Tìm kiếm',
+    '무협': 'Võ hiệp',
+    '사극': 'Cổ trang',
+    '무협/사극': 'Võ hiệp/Cổ trang',
+    '개그': 'Hài',
+    '코미디': 'Hài hước',
+    '개그/코미디': 'Hài hước',
+    '일상': 'Đời thường',
+    '학원': 'Học đường',
+    '캠퍼스': 'Đại học',
+    '학원/캠퍼스': 'Học đường',
+    '하렘': 'Harem',
+    '로맨스': 'Lãng mạn',
+    '순정': 'Ngôn tình',
+    '드라마': 'Drama',
+    '판타지': 'Fantasy',
+    '액션': 'Hành động',
+    '스릴러': 'Giật gân',
+    '공포': 'Kinh dị',
+    '호러': 'Kinh dị',
+    '미스터리': 'Bí ẩn',
+    '추리': 'Trinh thám',
+    '스포츠': 'Thể thao',
+    '백합': 'Bách hợp (GL)',
+    '보이즈러브': 'Đam mỹ (BL)',
+    '이세계': 'Dị giới',
+    '회귀': 'Trùng sinh',
+    '복수': 'Báo thù',
+    '밀프': 'MILF',
+    '유부녀': 'Vợ người ta',
+    '오피스': 'Công sở',
+    '순애': 'Thuần ái',
+    '조교': 'Huấn luyện',
+    '최면': 'Thôi miên',
+    '촉수': 'Xúc tu',
+    '이종족': 'Dị tộc',
+    '첫 화 보기': 'Đọc từ Chap 1',
+    '첫화보기': 'Đọc từ Chap 1',
+    '이어보기': 'Đọc tiếp',
+    '회차 목록': 'Danh sách chap',
+    '목록': 'Mục lục',
+    '이전화': 'Chap trước',
+    '다음화': 'Chap sau',
+    '댓글': 'Bình luận',
+    '공지사항': 'Thông báo',
+    '월': 'T2',
+    '화': 'T3',
+    '수': 'T4',
+    '목': 'T5',
+    '금': 'T6',
+    '토': 'T7',
+    '일': 'CN',
+    '월요일': 'Thứ 2',
+    '화요일': 'Thứ 3',
+    '수요일': 'Thứ 4',
+    '목요일': 'Thứ 5',
+    '금요일': 'Thứ 6',
+    '토요일': 'Thứ 7',
+    '일요일': 'Chủ nhật',
+    '방금 전': 'Vừa xong',
+    '어제': 'Hôm qua',
+    '오늘': 'Hôm nay',
+    '신작': 'Mới',
+    '업데이트': 'Cập nhật',
+  };
+
+  const CJK_OR_HANGUL_RE = /[가-힣ぁ-んァ-ン一-龯]/;
+
+  function tryInstantPatternTranslate(raw) {
+    if (!raw) return null;
+    const t = raw.replace(/\s+/g, ' ').trim();
+    if (!t) return null;
+    if (STATIC_UI_TERM_MAP[t]) return STATIC_UI_TERM_MAP[t];
+
+    // Hashtag genre chip e.g. "#로맨스" or "#학원/캠퍼스"
+    if (t.startsWith('#') && t.length > 1) {
+      const inner = t.slice(1).trim();
+      const mapped = tryInstantPatternTranslate(inner);
+      if (mapped) return '#' + mapped;
+    }
+
+    // Slash-combined genres e.g. "로맨스/드라마"
+    if (t.includes('/') && t.length <= 24 && !/\d/.test(t)) {
+      const parts = t.split('/').map((p) => p.trim());
+      if (parts.length >= 2 && parts.every((p) => STATIC_UI_TERM_MAP[p])) {
+        return parts.map((p) => STATIC_UI_TERM_MAP[p]).join('/');
+      }
+    }
+
+    // Episode numbers: "제10화", "164화", "제 12.5 화", "第15話"
+    let m = t.match(/^(?:제|第)?\s*(\d+(?:\.\d+)?)\s*(?:화|話|话|회|장)$/i);
+    if (m) return `Chap ${m[1]}`;
+
+    m = t.match(/^(?:제|第)?\s*(\d+(?:\.\d+)?)\s*(?:화|話|话)\s*\(\s*완결?\s*\)$/i);
+    if (m) return `Chap ${m[1]} (END)`;
+
+    if (/^(?:최종화|완결화)$/.test(t)) return 'Chap Cuối';
+    if (/^프롤로그$/.test(t)) return 'Mở đầu (Prologue)';
+    if (/^에필로그$/.test(t)) return 'Kết (Epilogue)';
+    if (/^(?:특별편|외전|번외)$/.test(t)) return 'Ngoại truyện';
+
+    // Total episodes / views / relative timestamps on newxtoon5.com
+    m = t.match(/^총\s*(\d+)\s*(?:화|회|편)$/);
+    if (m) return `Tổng ${m[1]} chap`;
+
+    m = t.match(/^(\d+)\s*초\s*전$/);
+    if (m) return `${m[1]} giây trước`;
+    m = t.match(/^(\d+)\s*분\s*전$/);
+    if (m) return `${m[1]} phút trước`;
+    m = t.match(/^(\d+)\s*시간\s*전$/);
+    if (m) return `${m[1]} giờ trước`;
+    m = t.match(/^(\d+)\s*일\s*전$/);
+    if (m) return `${m[1]} ngày trước`;
+    m = t.match(/^(\d+)\s*주\s*전$/);
+    if (m) return `${m[1]} tuần trước`;
+    m = t.match(/^(\d+)\s*개월\s*전$/);
+    if (m) return `${m[1]} tháng trước`;
+
+    return null;
+  }
+
+  function applyTranslatedTextToLeafElement(el, viText, isCardTitle) {
+    if (!el || !viText) return;
+    if (!el.dataset.smtOrigText) {
+      el.dataset.smtOrigText = el.textContent;
+    }
+    el.dataset.smtViText = viText;
+    translatedTitleElements.add(el);
+
+    if (!showingOriginal) {
+      el.textContent = viText;
+      if (isCardTitle) {
+        el.setAttribute('title', `${viText} (${el.dataset.smtOrigText.trim()})`);
+        // Allow up to 2 crisp lines on single-line .truncate h3 cards (e.g. newxtoon5.com) so Vietnamese titles aren't clipped
+        if (el.classList && el.classList.contains('truncate')) {
+          el.style.whiteSpace = 'normal';
+          el.style.display = '-webkit-box';
+          el.style.webkitBoxOrient = 'vertical';
+          el.style.webkitLineClamp = '2';
+          el.style.lineHeight = '1.28';
+          el.style.maxHeight = '2.6em';
+          el.style.overflow = 'hidden';
+        }
+      }
+    }
+  }
+
+  function toggleTranslatedTitlesOriginal(showOrig) {
+    for (const el of translatedTitleElements) {
+      if (!el || !el.isConnected) continue;
+      const target = showOrig ? el.dataset.smtOrigText : el.dataset.smtViText;
+      if (typeof target === 'string' && target.length > 0) {
+        el.textContent = target;
+      }
+    }
+  }
+
+  const UI_BADGE_SELECTORS = [
+    '.cover-shell span',
+    'a.filter-chip',
+    '[data-genre-filter]',
+    'a[href*="genre="]',
+    'a[href*="category="]',
+    'a.comic-link p',
+    'a.chapter-item span',
+    'a.chapter-item p',
+    'nav a',
+    'header a',
+    'main h2',
+    'main button',
+    'main a',
+  ].join(', ');
+
+  const COMIC_TITLE_AND_DESC_SELECTORS = [
+    'h1#comic-title',
+    '[data-comic-description]',
+    '.comic-description-copy',
+    'a.comic-link:not([data-cover-ad]) h3',
+    'a.comic-link:not([data-cover-ad]) h4',
+    'a[href*="/comics/"]:not([data-cover-ad]) h3',
+    'a[href*="/comics/"]:not([data-cover-ad]) h4',
+    'a.chapter-item span',
+    'a.chapter-item div',
+    '.list-subject a',
+    '.list-subject',
+    '.wr-subject a',
+    '.toon_name',
+    '.comics-card__title',
+    '.manga-title',
+    '.series-title',
+    '.post-title h1',
+    '.post-title h3',
+    '.bsx a .tt',
+  ].join(', ');
+
+  function applyInstantStaticUITranslations() {
+    let count = 0;
+    const nodes = document.querySelectorAll(UI_BADGE_SELECTORS);
+    for (const el of nodes) {
+      if (!el || !el.isConnected || el.children.length > 0) continue;
+      if (el.closest && el.closest('[data-cover-ad], [data-ad-click]')) continue;
+      const raw = (el.dataset.smtOrigText || el.textContent || '').trim();
+      if (!raw || raw.length > 42 || !CJK_OR_HANGUL_RE.test(raw)) continue;
+      const instant = tryInstantPatternTranslate(raw);
+      if (instant && instant !== raw) {
+        applyTranslatedTextToLeafElement(el, instant, false);
+        count++;
+      }
+    }
+    return count;
+  }
+
+  function collectTranslatableTitleElements(forceRefresh) {
+    applyInstantStaticUITranslations();
+
+    const candidates = [];
+    const seenEls = new Set();
+    const nodes = document.querySelectorAll(COMIC_TITLE_AND_DESC_SELECTORS);
+
+    for (const el of nodes) {
+      if (!el || !el.isConnected || seenEls.has(el)) continue;
+      if (hostEl && (el === hostEl || hostEl.contains(el))) continue;
+      if (el.closest && el.closest('[data-cover-ad], [data-ad-click]')) continue;
+      // Only modify leaf text elements so we never wipe child icons/thumbnails/layout tags
+      if (el.children.length > 0) {
+        // Exception: pure <br>-formatted synopsis block
+        const nonBrChildren = Array.from(el.children).filter((c) => c.tagName !== 'BR');
+        if (nonBrChildren.length > 0) continue;
+      }
+
+      if (!forceRefresh && el.dataset.smtViText) continue;
+
+      const orig = (el.dataset.smtOrigText || el.textContent || '').replace(/\s+/g, ' ').trim();
+      if (orig.length < 2 || orig.length > 750) continue;
+      if (!CJK_OR_HANGUL_RE.test(orig)) continue;
+
+      const instant = tryInstantPatternTranslate(orig);
+      if (instant) {
+        applyTranslatedTextToLeafElement(el, instant, false);
+        seenEls.add(el);
+        continue;
+      }
+
+      const isCardTitle =
+        el.tagName === 'H1' ||
+        el.tagName === 'H3' ||
+        el.tagName === 'H4' ||
+        (el.classList && (el.classList.contains('toon_name') || el.classList.contains('tt')));
+
+      if (!forceRefresh && titleTranslationCache.has(orig)) {
+        applyTranslatedTextToLeafElement(el, titleTranslationCache.get(orig), isCardTitle);
+        seenEls.add(el);
+        continue;
+      }
+
+      seenEls.add(el);
+      candidates.push({ el, orig, isCardTitle });
+    }
+
+    // Prioritize elements currently visible in viewport first so top cards translate in ~0.8s!
+    const vh = window.innerHeight || 1024;
+    candidates.sort((a, b) => {
+      const ra = a.el.getBoundingClientRect();
+      const rb = b.el.getBoundingClientRect();
+      const aVis = ra.bottom >= -100 && ra.top <= vh + 400 ? 0 : 1;
+      const bVis = rb.bottom >= -100 && rb.top <= vh + 400 ? 0 : 1;
+      if (aVis !== bVis) return aVis - bVis;
+      return ra.top - rb.top;
+    });
+
+    return candidates;
+  }
+
+  async function translatePageComicTitles(opts = {}) {
+    const manual = !!opts.manual;
+    const forceRefresh = !!opts.forceRefresh;
+
+    if (titlesTranslating) {
+      if (manual) showToast('⏳ Đang dịch tiêu đề & mô tả truyện...', 1800);
+      return;
+    }
+
+    const candidates = collectTranslatableTitleElements(forceRefresh);
+    updateUIState();
+
+    if (candidates.length === 0) {
+      if (manual) {
+        if (translatedTitleElements.size > 0) {
+          if (showingOriginal) {
+            toggleShowOriginal(false);
+            showToast(`🇻🇳 Đã hiện lại ${translatedTitleElements.size} tiêu đề & nhãn Tiếng Việt!`);
+          } else {
+            showToast(`✅ Đã dịch đầy đủ ${translatedTitleElements.size} tiêu đề & thông tin truyện trên trang!`);
+          }
+        } else {
+          showToast('Không tìm thấy tiêu đề tiếng Hàn/Nhật/Trung mới cần dịch trên trang này.');
+        }
+      }
+      return;
+    }
+
+    // Deduplicate identical raw strings across recommended/ranking sections so each title is translated only once
+    const uniqueStrings = [];
+    const targetsByString = new Map();
+    for (const c of candidates) {
+      if (!targetsByString.has(c.orig)) {
+        targetsByString.set(c.orig, []);
+        uniqueStrings.push(c.orig);
+      }
+      targetsByString.get(c.orig).push(c);
+    }
+
+    titlesTranslating = true;
+    updateUIState();
+    if (manual) {
+      showToast(`📖 Đang dịch ${uniqueStrings.length} tên truyện & mô tả sang Tiếng Việt...`, 2600);
+    }
+
+    let translatedAny = 0;
+    const CHUNK = 26;
+    try {
+      for (let i = 0; i < uniqueStrings.length; i += CHUNK) {
+        const slice = uniqueStrings.slice(i, i + CHUNK);
+        const res = await callNative({
+          action: 'translateTexts',
+          texts: slice,
+        });
+        if (res && res.ok && Array.isArray(res.translations)) {
+          for (let k = 0; k < slice.length; k++) {
+            const srcStr = slice[k];
+            const viStr = typeof res.translations[k] === 'string' ? res.translations[k].trim() : '';
+            if (viStr && viStr !== srcStr) {
+              titleTranslationCache.set(srcStr, viStr);
+              const targets = targetsByString.get(srcStr) || [];
+              for (const t of targets) {
+                applyTranslatedTextToLeafElement(t.el, viStr, t.isCardTitle);
+                translatedAny++;
+              }
+            }
+          }
+          persistTitleCache();
+          updateUIState();
+        }
+      }
+      if (manual) {
+        showToast(
+          translatedAny > 0
+            ? `✅ Đã dịch ${translatedAny} tiêu đề & mô tả truyện sang Tiếng Việt!`
+            : '⚠️ Không dịch được tiêu đề (hãy kiểm tra kết nối mạng/API).'
+        );
+      }
+    } catch (_) {
+      if (manual) showToast('⚠️ Lỗi khi dịch tiêu đề truyện.');
+    } finally {
+      titlesTranslating = false;
+      updateUIState();
+    }
+  }
+
+  function scheduleAutoTitleTranslation(delayMs = 350) {
+    if (settings.autoTranslateTitles === false) return;
+    if (autoTitleTimer) clearTimeout(autoTitleTimer);
+    autoTitleTimer = setTimeout(() => {
+      autoTitleTimer = null;
+      translatePageComicTitles({ manual: false });
+    }, delayMs);
+  }
+
+  function ensureTitleMutationObserver() {
+    if (titleMutationObserver) return;
+    titleMutationObserver = new MutationObserver((mutations) => {
+      if (settings.autoTranslateTitles === false) return;
+      for (const m of mutations) {
+        if (m.addedNodes && m.addedNodes.length > 0) {
+          for (const n of m.addedNodes) {
+            if (n.nodeType === 1 && n !== hostEl && (!hostEl || !hostEl.contains(n))) {
+              scheduleAutoTitleTranslation(450);
+              return;
+            }
+          }
+        }
+      }
+    });
+    titleMutationObserver.observe(document.documentElement, { childList: true, subtree: true });
   }
 
   // ======================== SHADOW DOM UI ========================
@@ -1242,8 +1788,12 @@
       <span class="m-sub" id="lblLive">TẮT</span>
     </button>
     <button class="m-btn" id="btnBatch">
-      <span id="lblBatchTitle">📥 Dịch sẵn cả chap (Turbo x5)</span>
+      <span id="lblBatchTitle">📥 Dịch sẵn cả chap (Turbo x10)</span>
       <span class="m-sub" id="lblBatchSub">Siêu tốc</span>
+    </button>
+    <button class="m-btn" id="btnTranslateTitles">
+      <span id="lblTitlesBtn">📖 Dịch tên truyện & mô tả</span>
+      <span class="m-sub" id="lblTitlesSub">Chọn truyện</span>
     </button>
     <button class="m-btn" id="btnWakePCQuick" style="display:none;background:rgba(59,130,246,0.22);border:1px solid rgba(96,165,250,0.4);">
       <span>💻 Đánh thức PC từ Sleep</span>
@@ -1456,6 +2006,11 @@
       <div class="switch-row">
         <span style="font-size:13.2px;font-weight:600;">Tự bật "Vừa lướt vừa dịch" khi qua chap mới</span>
         <input type="checkbox" id="chkAutoScroll" style="width:20px;height:20px;" />
+      </div>
+
+      <div class="switch-row">
+        <span style="font-size:13.2px;font-weight:600;color:#A7F3D0;">📖 Tự dịch tên truyện, thể loại & mô tả khi chọn truyện</span>
+        <input type="checkbox" id="chkAutoTitles" checked style="width:20px;height:20px;" />
       </div>
 
       <div class="field" style="margin-top:8px;">
@@ -1712,12 +2267,19 @@
     $('lblLive').textContent = liveScrollActive ? 'ĐANG BẬT' : 'TẮT';
 
     $('btnBatch').classList.toggle('active-orange', batchRunning);
-    $('lblBatchTitle').textContent = batchRunning ? '⏹️ Dừng dịch sẵn chap' : '📥 Dịch sẵn cả chap (Turbo x5)';
+    $('lblBatchTitle').textContent = batchRunning ? '⏹️ Dừng dịch sẵn chap' : '📥 Dịch sẵn cả chap (Turbo x10)';
     $('lblBatchSub').textContent = batchRunning ? `${batchDone}/${batchTotal}` : 'Siêu tốc';
 
+    const titleCount = translatedTitleElements.size;
+    $('btnTranslateTitles').classList.toggle('active-green', titleCount > 0 && !showingOriginal);
+    $('lblTitlesBtn').textContent = titlesTranslating ? '⏳ Đang dịch tên truyện...' : '📖 Dịch tên truyện & mô tả';
+    $('lblTitlesSub').textContent = titleCount > 0 ? `${titleCount} mục` : 'Chọn truyện';
+
     const translatedCount = trackedElements.size;
-    $('lblOrigCount').textContent = `${translatedCount} ảnh`;
-    $('lblOrigTitle').textContent = showingOriginal ? '🇻🇳 Hiện lại bản Tiếng Việt' : '👁️ Xem ảnh gốc';
+    $('lblOrigCount').textContent = translatedCount > 0
+      ? `${translatedCount} ảnh`
+      : (titleCount > 0 ? `${titleCount} tên` : '0 ảnh');
+    $('lblOrigTitle').textContent = showingOriginal ? '🇻🇳 Hiện lại bản Tiếng Việt' : '👁️ Xem ảnh / tên gốc';
     $('btnToggleOrig').classList.toggle('active-orange', showingOriginal);
 
     $('btnPickOne').classList.toggle('active-orange', singlePickMode);
@@ -1807,6 +2369,13 @@
     startBatchPretranslate();
   });
 
+  $('btnTranslateTitles').addEventListener('click', () => {
+    showingOriginal = false;
+    menuOpen = false;
+    updateUIState();
+    translatePageComicTitles({ manual: true, forceRefresh: false });
+  });
+
   $('btnWakePCQuick').addEventListener('click', async () => {
     menuOpen = false;
     updateUIState();
@@ -1853,8 +2422,8 @@
   });
 
   $('btnToggleOrig').addEventListener('click', () => {
-    if (trackedElements.size === 0) {
-      showToast('Chưa có ảnh nào được dịch trên trang này.');
+    if (trackedElements.size === 0 && translatedTitleElements.size === 0) {
+      showToast('Chưa có ảnh hoặc tiêu đề nào được dịch trên trang này.');
       return;
     }
     toggleShowOriginal(!showingOriginal);
@@ -2103,8 +2672,12 @@
 
   $('btnClearCache').addEventListener('click', async () => {
     await callNative({ action: 'clearCache' });
+    titleTranslationCache.clear();
+    try {
+      localStorage.removeItem(TITLE_CACHE_STORAGE_KEY);
+    } catch (_) {}
     $('lblCacheInfo').textContent = 'Cache ảnh đã dịch: 0 ảnh';
-    showToast('🗑️ Đã xóa bộ nhớ đệm ảnh đã dịch');
+    showToast('🗑️ Đã xóa bộ nhớ đệm ảnh & tiêu đề đã dịch');
   });
 
   $('btnSaveSettings').addEventListener('click', async () => {
@@ -2131,6 +2704,9 @@
     settingsOpen = false;
     modalBackdrop.classList.remove('open');
     updateUIState();
+    if (settings.autoTranslateTitles !== false) {
+      scheduleAutoTitleTranslation(150);
+    }
     showToast('✅ Đã lưu cài đặt Turbo & Hồ sơ truyện!');
   });
 
@@ -2209,6 +2785,7 @@
     $('chkUppercase').checked = settings.uppercaseComicText !== false;
     $('chkSkipSFX').checked = !!settings.skipOutsideBubbleSFX;
     $('chkAutoScroll').checked = !!settings.autoTranslateOnScroll;
+    $('chkAutoTitles').checked = settings.autoTranslateTitles !== false;
     $('chkAutoLearnCtx').checked = settings.autoLearnStoryContext !== false;
   }
 
@@ -2258,6 +2835,7 @@
       uppercaseComicText: $('chkUppercase').checked,
       skipOutsideBubbleSFX: $('chkSkipSFX').checked,
       autoTranslateOnScroll: $('chkAutoScroll').checked,
+      autoTranslateTitles: $('chkAutoTitles').checked,
       autoLearnStoryContext: $('chkAutoLearnCtx').checked,
     };
   }
@@ -2296,12 +2874,16 @@
 
   refreshSettingsFromNative().then(() => {
     updateUIState();
+    ensureTitleMutationObserver();
+    if (settings.autoTranslateTitles !== false) {
+      scheduleAutoTitleTranslation(220);
+    }
     if (settings.autoTranslateOnScroll) {
       setTimeout(() => {
         if (scanComicPanels(true).length >= 2) {
           startLiveScrollObserver();
         }
-      }, 650);
+      }, 500);
     }
   });
 })();

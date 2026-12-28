@@ -58,6 +58,11 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)fetchAvailableModelsWithSettings:(SMTSettingsManager *)settings
                               completion:(void (^)(NSArray<NSString *> * _Nullable models, NSString * _Nullable error))completion;
 
+/// Translates an array of plain UI strings (comic titles, series names, synopses, chapter labels) without polluting Story Context
+- (void)translatePlainTexts:(NSArray<NSString *> *)texts
+                   settings:(SMTSettingsManager *)settings
+                 completion:(void (^)(NSArray<NSString *> * _Nullable translations, NSString * _Nullable error))completion;
+
 @end
 
 NS_ASSUME_NONNULL_END

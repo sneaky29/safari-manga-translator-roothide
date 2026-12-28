@@ -84,6 +84,7 @@ static NSString * const kSMTPrefsSuiteKey = @"com.sneaky29.safarimangatranslator
         _autoTranslateOnScroll = NO;
         _skipOutsideBubbleSFX = NO;
         _autoLearnStoryContext = YES;
+        _autoTranslateTitles = YES;
 
         _defaults = useStorage ? [NSUserDefaults standardUserDefaults] : nil;
         NSDictionary *saved = _defaults ? [_defaults dictionaryForKey:kSMTPrefsSuiteKey] : nil;
@@ -320,6 +321,9 @@ static NSString *smt_normalize_multi_key_string(id val) {
     if (dict[@"autoLearnStoryContext"] != nil) {
         _autoLearnStoryContext = [dict[@"autoLearnStoryContext"] boolValue];
     }
+    if (dict[@"autoTranslateTitles"] != nil) {
+        _autoTranslateTitles = [dict[@"autoTranslateTitles"] boolValue];
+    }
 
     if (persist && _defaults) {
         [_defaults setObject:[self toDictionaryUnlocked] forKey:kSMTPrefsSuiteKey];
@@ -516,7 +520,8 @@ static NSString *smt_normalize_multi_key_string(id val) {
         @"fontScale": @(_fontScale),
         @"autoTranslateOnScroll": @(_autoTranslateOnScroll),
         @"skipOutsideBubbleSFX": @(_skipOutsideBubbleSFX),
-        @"autoLearnStoryContext": @(_autoLearnStoryContext)
+        @"autoLearnStoryContext": @(_autoLearnStoryContext),
+        @"autoTranslateTitles": @(_autoTranslateTitles)
     };
 }
 
@@ -549,7 +554,7 @@ static NSString *smt_normalize_multi_key_string(id val) {
         _memCache = [[NSCache alloc] init];
         _memCache.countLimit = 50;
         _ioQueue = dispatch_queue_create("com.sneaky29.smt.cache", DISPATCH_QUEUE_SERIAL);
-        _diskDir = [NSTemporaryDirectory() stringByAppendingPathComponent:@"SMTTranslatedPanelsV5"];
+        _diskDir = [NSTemporaryDirectory() stringByAppendingPathComponent:@"SMTTranslatedPanelsV6"];
         [[NSFileManager defaultManager] createDirectoryAtPath:_diskDir
                                   withIntermediateDirectories:YES
                                                    attributes:nil
@@ -584,7 +589,7 @@ static NSString *smt_normalize_multi_key_string(id val) {
         provider = [provider stringByAppendingString:@"+localpc"];
     }
     NSString *ctxFp = (effectiveMode == SMTEngineModeFreeGoogle) ? @"none" : (contextFingerprint ?: @"default");
-    NSString *raw = [NSString stringWithFormat:@"v5|c=%@|ch=%@|img=%@|ctx=%@|m=%ld|prov=%@|model=%@|lang=%@|uc=%d|fs=%.2f|sfx=%d",
+    NSString *raw = [NSString stringWithFormat:@"v6|c=%@|ch=%@|img=%@|ctx=%@|m=%ld|prov=%@|model=%@|lang=%@|uc=%d|fs=%.2f|sfx=%d",
                      comicId ?: @"",
                      chapterId ?: @"",
                      imageID ?: @"",

@@ -98,7 +98,7 @@ static NSString * const kSMTSafariUserAgent =
         NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
         cfg.timeoutIntervalForRequest = 48.0;
         cfg.timeoutIntervalForResource = 95.0;
-        cfg.HTTPMaximumConnectionsPerHost = 6;
+        cfg.HTTPMaximumConnectionsPerHost = 16;
         _session = [NSURLSession sessionWithConfiguration:cfg];
 
         // Ultra-fast 1.2s LAN probe session so checking a sleeping PC never slows down Cloud fallback
@@ -1541,10 +1541,10 @@ static int smt_hex_nibble(char c) {
     size_t imgH = CGImageGetHeight(fullCG);
 
     NSMutableArray<NSValue *> *tileRects = [NSMutableArray array];
-    if (imgH > 2200 && imgH > (size_t)(imgW * 2.2)) {
-        size_t tileH = MIN((size_t)1950, (size_t)(imgW * 2.1));
-        if (tileH < 900) tileH = 900;
-        size_t overlap = 180;
+    if (imgH > 3400 && imgH > (size_t)(imgW * 4.5)) {
+        size_t tileH = MIN((size_t)2600, (size_t)(imgW * 4.0));
+        if (tileH < 1100) tileH = 1100;
+        size_t overlap = 200;
         size_t y = 0;
         while (y < imgH) {
             size_t h = MIN(tileH, imgH - y);
@@ -1983,6 +1983,174 @@ static int smt_hex_nibble(char c) {
 
     NSString *normBase = [SMTTranslatorService normalizeOpenAIBaseURL:[settings openAIBaseURLForProvider:prov]];
     [self fetchAvailableModelsFromOpenAIBase:normBase apiKey:key session:_session completion:completion];
+}
+
+#pragma mark - Comic Title, Synopsis & Browse UI Batch Translation (Isolated from Story Context)
+
+- (void)translatePlainTexts:(NSArray<NSString *> *)texts
+                   settings:(SMTSettingsManager *)settings
+                 completion:(void (^)(NSArray<NSString *> * _Nullable translations, NSString * _Nullable error))completion {
+    if (![texts isKindOfClass:[NSArray class]] || texts.count == 0) {
+        completion(@[], nil);
+        return;
+    }
+
+    SMTPageTranslationContext *uiPageCtx = [[SMTPageTranslationContext alloc] init];
+    uiPageCtx.comicId = @"__smt_ui_titles__";
+    uiPageCtx.chapterId = @"__smt_ui_browse__";
+    uiPageCtx.pageIndex = 0;
+    uiPageCtx.pageId = @"ui_titles_p0";
+    uiPageCtx.slidingWindowReference = @"";
+    uiPageCtx.wantsContextNotes = NO;
+
+    NSMutableArray<SMTTextBlock *> *blocks = [NSMutableArray arrayWithCapacity:texts.count];
+    for (NSUInteger i = 0; i < texts.count; i++) {
+        NSString *s = [texts[i] isKindOfClass:[NSString class]]
+            ? [(NSString *)texts[i] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]
+            : @"";
+        SMTTextBlock *blk = [[SMTTextBlock alloc] init];
+        blk.bubbleId = [NSString stringWithFormat:@"ui_titles_p0_b%lu", (unsigned long)i];
+        blk.sourceText = s;
+        blk.translatedText = @"";
+        [blocks addObject:blk];
+    }
+
+    SMTBatchPageUnit *unit = [[SMTBatchPageUnit alloc] init];
+    unit.pageContext = uiPageCtx;
+    unit.blocks = blocks;
+
+    void (^finalizeWithGoogleFallback)(void) = ^{
+        NSMutableArray<SMTTextBlock *> *missingBlocks = [NSMutableArray array];
+        for (SMTTextBlock *b in blocks) {
+            if (b.sourceText.length > 0 && b.translatedText.length == 0) {
+                [missingBlocks addObject:b];
+            }
+        }
+        void (^collectAndReturn)(NSString * _Nullable errStr) = ^(NSString * _Nullable errStr) {
+            NSMutableArray<NSString *> *outArr = [NSMutableArray arrayWithCapacity:blocks.count];
+            NSUInteger anyTranslated = 0;
+            for (SMTTextBlock *b in blocks) {
+                if (b.translatedText.length > 0) {
+                    [outArr addObject:b.translatedText];
+                    anyTranslated++;
+                } else {
+                    [outArr addObject:(b.sourceText ?: @"")];
+                }
+            }
+            if (anyTranslated == 0 && errStr.length > 0) {
+                completion(nil, errStr);
+            } else {
+                completion(outArr, nil);
+            }
+        };
+
+        if (missingBlocks.count == 0) {
+            collectAndReturn(nil);
+            return;
+        }
+        SMTBatchPageUnit *fallbackUnit = [[SMTBatchPageUnit alloc] init];
+        fallbackUnit.pageContext = uiPageCtx;
+        fallbackUnit.blocks = missingBlocks;
+        [self translateBatchUnitsWithFreeGoogle:@[fallbackUnit] settings:settings completion:^(BOOL ok, NSString * _Nullable gErr) {
+            collectAndReturn(ok ? nil : gErr);
+        }];
+    };
+
+    if (settings.engineMode == SMTEngineModeFreeGoogle || ![settings hasActiveAIApiKey]) {
+        [self translateBatchUnitsWithFreeGoogle:@[unit] settings:settings completion:^(BOOL ok, NSString * _Nullable err) {
+            if (!ok) {
+                completion(nil, err ?: @"Không dịch được tiêu đề truyện.");
+                return;
+            }
+            NSMutableArray<NSString *> *outArr = [NSMutableArray arrayWithCapacity:blocks.count];
+            for (SMTTextBlock *b in blocks) {
+                [outArr addObject:(b.translatedText.length > 0 ? b.translatedText : (b.sourceText ?: @""))];
+            }
+            completion(outArr, nil);
+        }];
+        return;
+    }
+
+    NSString *sysPrompt =
+        @"Bạn là biên tập viên bản địa hóa tên/tiêu đề truyện tranh, thể loại và tóm tắt cốt truyện (Manhwa Hàn, Manga Nhật, Manhua Trung, bao gồm cả truyện người lớn 18+) sang Tiếng Việt tự nhiên, cuốn hút, chuẩn văn phong web truyện tranh Việt Nam.\n"
+        @"QUY TẮC BẮT BUỘC:\n"
+        @"1. Tiêu đề bộ truyện: Dịch sang Tiếng Việt hấp dẫn, gọn gàng, đúng sắc thái gốc (võ hiệp, hành động, học đường, lãng mạn hoặc 18+ táo bạo/gợi cảm; TUYỆT ĐỐI KHÔNG kiểm duyệt hay làm cụt ý). Tên nhân vật chuyển sang Romaji hoặc Hán-Việt tự nhiên.\n"
+        @"2. Đoạn giới thiệu / tóm tắt nội dung hoặc nhãn chương (ví dụ '제10화' -> 'Chap 10'): Dịch mượt mà, rõ nghĩa.\n"
+        @"3. Sao chép CHÍNH XÁC 100% `page_id` và từng `bubble_id` từ Input sang Output. Không bỏ sót mục nào.\n"
+        @"4. CHỈ trả về DUY NHẤT 1 JSON Object hợp lệ:\n"
+        @"{\"page_id\":\"ui_titles_p0\",\"translations\":[{\"bubble_id\":\"ui_titles_p0_b0\",\"vi\":\"...\"}]}";
+
+    NSString *expectedId = @"";
+    NSString *usrPrompt = [SMTTranslatorService buildUserPromptForBatchUnits:@[unit] outExpectedId:&expectedId];
+
+    [self probeLocalPCWithSettings:settings forceProbe:NO completion:^(BOOL pcOnline, NSString * _Nullable pcBase, NSString * _Nullable pcModel) {
+        if (pcOnline && pcBase.length > 0) {
+            [self executeOpenAIBatchAtBase:pcBase
+                                  provider:@"localpc"
+                                   keyPool:@[@"local-pc"]
+                                keyAttempt:0
+                                     model:(pcModel ?: @"gemma3:12b")
+                              systemPrompt:sysPrompt
+                                userPrompt:usrPrompt
+                           expectedBatchId:expectedId
+                            allowReasoning:NO
+                           allowJsonFormat:YES
+                                retryCount:0
+                                     units:@[unit]
+                                completion:^(BOOL ok, NSInteger code, NSDictionary *ctxNotes, NSString *pcErr) {
+                if (!ok) [self invalidateLocalPCProbeCache];
+                finalizeWithGoogleFallback();
+            }];
+            return;
+        }
+
+        NSString *prov = settings.aiProvider ?: @"sybil";
+        NSArray<NSString *> *pool = [settings apiKeyPoolForProvider:prov];
+        if (pool.count == 0) {
+            NSString *alt = [settings secondaryUncensoredFallbackProviderExcluding:@""];
+            if (alt.length > 0) {
+                prov = alt;
+                pool = [settings apiKeyPoolForProvider:prov];
+            }
+        }
+        if (pool.count == 0) {
+            finalizeWithGoogleFallback();
+            return;
+        }
+
+        if ([prov isEqualToString:@"gemini"]) {
+            [self executeGeminiBatchWithKeyPool:pool
+                                     keyAttempt:0
+                                          model:[settings modelNameForProvider:@"gemini"]
+                                   systemPrompt:sysPrompt
+                                     userPrompt:usrPrompt
+                                expectedBatchId:expectedId
+                                     retryCount:0
+                                          units:@[unit]
+                                     completion:^(BOOL ok, BOOL blocked, NSDictionary *ctxNotes, NSString *err) {
+                finalizeWithGoogleFallback();
+            }];
+            return;
+        }
+
+        NSString *normBase = [SMTTranslatorService normalizeOpenAIBaseURL:[settings openAIBaseURLForProvider:prov]];
+        NSString *model = [settings modelNameForProvider:prov];
+        [self executeOpenAIBatchAtBase:normBase
+                              provider:prov
+                               keyPool:pool
+                            keyAttempt:0
+                                 model:model
+                          systemPrompt:sysPrompt
+                            userPrompt:usrPrompt
+                       expectedBatchId:expectedId
+                        allowReasoning:YES
+                       allowJsonFormat:YES
+                            retryCount:0
+                                 units:@[unit]
+                            completion:^(BOOL ok, NSInteger code, NSDictionary *ctxNotes, NSString *err) {
+            finalizeWithGoogleFallback();
+        }];
+    }];
 }
 
 @end

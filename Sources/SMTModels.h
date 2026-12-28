@@ -64,6 +64,7 @@ typedef NS_ENUM(NSInteger, SMTEngineMode) {
 @property (nonatomic, assign) BOOL autoTranslateOnScroll;
 @property (nonatomic, assign) BOOL skipOutsideBubbleSFX;
 @property (nonatomic, assign) BOOL autoLearnStoryContext;
+@property (nonatomic, assign) BOOL autoTranslateTitles;
 
 - (BOOL)hasActiveAIApiKey;
 - (NSString *)activeApiKey;

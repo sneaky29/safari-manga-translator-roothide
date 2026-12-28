@@ -110,7 +110,6 @@ SMTRegionStyle smt_clean_text_block_rgba(
         return style;
     }
 
-    /* Reference single-line height so multi-line blocks don't over-inflate margins */
     int ref_line_h = rh;
     if (line_rects && line_count > 0) {
         int sum_h = 0;
@@ -119,11 +118,12 @@ SMTRegionStyle smt_clean_text_block_rgba(
         }
         ref_line_h = sum_h / line_count;
     }
-    ref_line_h = smt_clamp(ref_line_h, 12, 160);
+    ref_line_h = smt_clamp(ref_line_h, 10, 160);
 
-    int core_margin = smt_clamp(ref_line_h / 6, 6, 18);
-    int halo_expand = smt_clamp(ref_line_h / 4, 9, 24);
-    int ring_margin = smt_clamp(ref_line_h / 5, 7, 18);
+    /* Tight, resolution-proportional core margin so nearby curved bubble borders are never eaten on 480-720px strips */
+    int core_margin = smt_clamp(ref_line_h / 7, 3, 14);
+    int halo_expand = smt_clamp(ref_line_h / 4, 7, 22);
+    int ring_margin = smt_clamp(ref_line_h / 5, 6, 18);
     int pad = halo_expand + ring_margin;
 
     int x0 = smt_clamp(rx - pad, 0, img_w - 1);
@@ -139,7 +139,6 @@ SMTRegionStyle smt_clean_text_block_rgba(
 
     size_t area = (size_t)pw * (size_t)ph;
     if (area > 5500000) {
-        /* Fallback for gigantic full-page boxes: clean individual lines */
         if (line_rects && line_count > 1) {
             for (int i = 0; i < line_count; i++) {
                 SMTRegionStyle st = smt_clean_text_block_rgba(rgba, img_w, img_h, bytes_per_row, line_rects[i], &line_rects[i], 1);
@@ -149,7 +148,6 @@ SMTRegionStyle smt_clean_text_block_rgba(
         return style;
     }
 
-    /* 1. Build 16-bin luminance histogram (ring pixels weighted 3x) to detect dominant background polarity */
     uint32_t bin_weight[16] = {0};
     uint64_t bin_r[16] = {0}, bin_g[16] = {0}, bin_b[16] = {0};
     uint32_t bin_count[16] = {0};
@@ -213,42 +211,25 @@ SMTRegionStyle smt_clean_text_block_rgba(
     uint8_t *visited = (uint8_t *)calloc(area, 1);
     int32_t *queue = (int32_t *)malloc(area * sizeof(int32_t));
     uint8_t *row_lr_rgb = (uint8_t *)malloc((size_t)ph * 6);
-    if (!core_zone || !mask || !visited || !queue || !row_lr_rgb) {
-        free(core_zone);
-        free(mask);
-        free(visited);
-        free(queue);
-        free(row_lr_rgb);
-        return style;
-    }
-
-    /* 2. Build shaped per-line Core Zone (core_zone == 1) + Halo Zone (core_zone == 2 -> outer halo allowed).
-     *    In oval speech bubbles, this keeps the 4 empty corners of union_rect OUT of core_zone so curved bubble outlines stay intact,
-     *    while bridging inter-line gaps so punctuation (!, ?, ..., ~) between lines is 100% erased! */
-    const SMTIntRect *active_lines = (line_rects && line_count > 0) ? line_rects : &union_rect;
-    int active_count = (line_rects && line_count > 0) ? line_count : 1;
-
     int *row_min_cx = (int *)malloc((size_t)ph * sizeof(int));
     int *row_max_cx = (int *)malloc((size_t)ph * sizeof(int));
-    if (!row_min_cx || !row_max_cx) {
-        free(row_min_cx);
-        free(row_max_cx);
-        free(core_zone);
-        free(mask);
-        free(visited);
-        free(queue);
-        free(row_lr_rgb);
+    if (!core_zone || !mask || !visited || !queue || !row_lr_rgb || !row_min_cx || !row_max_cx) {
+        free(core_zone); free(mask); free(visited); free(queue);
+        free(row_lr_rgb); free(row_min_cx); free(row_max_cx);
         return style;
     }
+
     for (int py = 0; py < ph; py++) {
         row_min_cx[py] = pw;
         row_max_cx[py] = 0;
     }
 
+    const SMTIntRect *active_lines = (line_rects && line_count > 0) ? line_rects : &union_rect;
+    int active_count = (line_rects && line_count > 0) ? line_count : 1;
+
     for (int li = 0; li < active_count; li++) {
         SMTIntRect lr = active_lines[li];
-        /* Slightly wider horizontal core margin catches trailing ! ? ~ that Vision sometimes clips */
-        int x_extra = core_margin + smt_clamp(ref_line_h / 4, 4, 14);
+        int x_extra = core_margin + smt_clamp(ref_line_h / 6, 2, 10);
         int lcx0 = smt_clamp(lr.x - x_extra, x0 + 1, x1 - 1) - x0;
         int lcx1 = smt_clamp(lr.x + lr.w + x_extra, x0 + 1, x1 - 1) - x0;
         int lcy0 = smt_clamp(lr.y - core_margin, y0 + 1, y1 - 1) - y0;
@@ -258,32 +239,30 @@ SMTRegionStyle smt_clean_text_block_rgba(
             if (lcx0 < row_min_cx[py]) row_min_cx[py] = lcx0;
             if (lcx1 > row_max_cx[py]) row_max_cx[py] = lcx1;
             for (int px = lcx0; px < lcx1; px++) {
-                core_zone[py * pw + px] = 2; /* 2 = strict core glyph zone */
+                core_zone[py * pw + px] = 2;
             }
         }
 
-        int lhx0 = smt_clamp(lr.x - halo_expand - 4, x0 + 1, x1 - 1) - x0;
-        int lhx1 = smt_clamp(lr.x + lr.w + halo_expand + 4, x0 + 1, x1 - 1) - x0;
+        int lhx0 = smt_clamp(lr.x - halo_expand - 3, x0 + 1, x1 - 1) - x0;
+        int lhx1 = smt_clamp(lr.x + lr.w + halo_expand + 3, x0 + 1, x1 - 1) - x0;
         int lhy0 = smt_clamp(lr.y - halo_expand, y0 + 1, y1 - 1) - y0;
         int lhy1 = smt_clamp(lr.y + lr.h + halo_expand, y0 + 1, y1 - 1) - y0;
         for (int py = lhy0; py < lhy1; py++) {
             for (int px = lhx0; px < lhx1; px++) {
                 if (core_zone[py * pw + px] == 0) {
-                    core_zone[py * pw + px] = 1; /* 1 = connected glyph halo zone */
+                    core_zone[py * pw + px] = 1;
                 }
             }
         }
     }
 
-    /* Bridge narrow vertical gaps between consecutive lines so inter-line dots/punctuation are never missed */
     for (int py = 1; py < ph - 1; py++) {
         if (row_min_cx[py] >= row_max_cx[py]) {
-            /* Check if there is a core row within core_margin above AND below */
             int up_py = -1, dn_py = -1;
-            for (int d = 1; d <= core_margin + 4 && (py - d) >= 0; d++) {
+            for (int d = 1; d <= core_margin + 5 && (py - d) >= 0; d++) {
                 if (row_min_cx[py - d] < row_max_cx[py - d]) { up_py = py - d; break; }
             }
-            for (int d = 1; d <= core_margin + 4 && (py + d) < ph; d++) {
+            for (int d = 1; d <= core_margin + 5 && (py + d) < ph; d++) {
                 if (row_min_cx[py + d] < row_max_cx[py + d]) { dn_py = py + d; break; }
             }
             if (up_py >= 0 && dn_py >= 0) {
@@ -298,7 +277,6 @@ SMTRegionStyle smt_clean_text_block_rgba(
         }
     }
 
-    /* 3. Sample per-row left & right local background outside each row's active core span! */
     for (int py = 0; py < ph; py++) {
         const uint8_t *row = rgba + (size_t)(y0 + py) * (size_t)bytes_per_row;
         uint8_t lr = (uint8_t)bg_r, lg = (uint8_t)bg_g, lb = (uint8_t)bg_b;
@@ -312,12 +290,8 @@ SMTRegionStyle smt_clean_text_block_rgba(
         int has_left = (left_strip_x1 - x0 >= 3);
         int has_right = (x1 - right_strip_x0 >= 3);
 
-        if (has_left) {
-            smt_sample_strip_bg(row, x0, left_strip_x1, is_dark, bg_r, bg_g, bg_b, &lr, &lg, &lb);
-        }
-        if (has_right) {
-            smt_sample_strip_bg(row, right_strip_x0, x1, is_dark, bg_r, bg_g, bg_b, &rr, &rg, &rb);
-        }
+        if (has_left) smt_sample_strip_bg(row, x0, left_strip_x1, is_dark, bg_r, bg_g, bg_b, &lr, &lg, &lb);
+        if (has_right) smt_sample_strip_bg(row, right_strip_x0, x1, is_dark, bg_r, bg_g, bg_b, &rr, &rg, &rb);
         if (has_left && !has_right) {
             rr = lr; rg = lg; rb = lb;
         } else if (!has_left && has_right) {
@@ -325,25 +299,17 @@ SMTRegionStyle smt_clean_text_block_rgba(
         } else if (has_left && has_right) {
             int l_diff = smt_max3(smt_abs((int)lr - bg_r), smt_abs((int)lg - bg_g), smt_abs((int)lb - bg_b));
             int r_diff = smt_max3(smt_abs((int)rr - bg_r), smt_abs((int)rg - bg_g), smt_abs((int)rb - bg_b));
-            if (l_diff > 45 && r_diff <= 38) {
-                lr = rr; lg = rg; lb = rb;
-            } else if (r_diff > 45 && l_diff <= 38) {
-                rr = lr; rg = lg; lb = rb;
-            }
+            if (l_diff > 45 && r_diff <= 38) { lr = rr; lg = rg; lb = rb; }
+            else if (r_diff > 45 && l_diff <= 38) { rr = lr; rg = lg; lb = rb; }
         }
 
-        row_lr_rgb[py * 6 + 0] = lr;
-        row_lr_rgb[py * 6 + 1] = lg;
-        row_lr_rgb[py * 6 + 2] = lb;
-        row_lr_rgb[py * 6 + 3] = rr;
-        row_lr_rgb[py * 6 + 4] = rg;
-        row_lr_rgb[py * 6 + 5] = rb;
+        row_lr_rgb[py * 6 + 0] = lr; row_lr_rgb[py * 6 + 1] = lg; row_lr_rgb[py * 6 + 2] = lb;
+        row_lr_rgb[py * 6 + 3] = rr; row_lr_rgb[py * 6 + 4] = rg; row_lr_rgb[py * 6 + 5] = rb;
     }
 
     free(row_min_cx);
     free(row_max_cx);
 
-    /* 4. Detect foreground glyph pixels */
     int denom_w = (pw > 1) ? (pw - 1) : 1;
     for (int py = 0; py < ph; py++) {
         const uint8_t *row = rgba + (size_t)(y0 + py) * (size_t)bytes_per_row;
@@ -360,14 +326,10 @@ SMTRegionStyle smt_clean_text_block_rgba(
             int exp_g = lg + ((rg - lg) * px) / denom_w;
             int exp_b = lb + ((rb - lb) * px) / denom_w;
 
-            int diff_row = smt_max3(smt_abs((int)p[0] - exp_r),
-                                    smt_abs((int)p[1] - exp_g),
-                                    smt_abs((int)p[2] - exp_b));
-            int diff_glob = smt_max3(smt_abs((int)p[0] - bg_r),
-                                     smt_abs((int)p[1] - bg_g),
-                                     smt_abs((int)p[2] - bg_b));
+            int diff_row = smt_max3(smt_abs((int)p[0] - exp_r), smt_abs((int)p[1] - exp_g), smt_abs((int)p[2] - exp_b));
+            int diff_glob = smt_max3(smt_abs((int)p[0] - bg_r), smt_abs((int)p[1] - bg_g), smt_abs((int)p[2] - bg_b));
             int in_core = (cz == 2);
-            int thresh = in_core ? 14 : 20;
+            int thresh = in_core ? 12 : 20;
             int effective_diff = row_is_divider ? diff_row : (in_core ? diff_row : (diff_row < diff_glob ? diff_row : diff_glob));
             if (effective_diff > thresh) {
                 mask[py * pw + px] = in_core ? 2 : 1;
@@ -375,7 +337,7 @@ SMTRegionStyle smt_clean_text_block_rgba(
         }
     }
 
-    /* 5. Protect outer speech-bubble borders touching the patch edge ONLY outside strict core_zone (mask == 1) */
+    /* Protect long speech-bubble borders touching the patch edge outside strict core_zone */
     for (int py = 0; py < ph; py++) {
         for (int px = 0; px < pw; px++) {
             if (px != 0 && px != pw - 1 && py != 0 && py != ph - 1) continue;
@@ -412,17 +374,14 @@ SMTRegionStyle smt_clean_text_block_rgba(
 
             int span_w = max_x - min_x + 1;
             int span_h = max_y - min_y + 1;
-            if (span_w * 100 > pw * 40 || span_h * 100 > ph * 40) {
+            if (span_w * 100 > pw * 35 || span_h * 100 > ph * 35) {
                 for (int i = 0; i < qt; i++) {
-                    if (mask[queue[i]] == 1) {
-                        mask[queue[i]] = 0;
-                    }
+                    if (mask[queue[i]] == 1) mask[queue[i]] = 0;
                 }
             }
         }
     }
 
-    /* 6. Grow connected brush tips from strict core (mask == 2) into allowed halo zone (core_zone >= 1) */
     memset(visited, 0, area);
     int qh = 0, qt = 0;
     for (size_t i = 0; i < area; i++) {
@@ -455,9 +414,7 @@ SMTRegionStyle smt_clean_text_block_rgba(
         mask[i] = (mask[i] == 2) ? 1 : 0;
     }
 
-    /* 7. Separable morphological dilation to wipe anti-aliased halos AND fill interior holes of outlined glyphs */
-    int rad = smt_clamp(ref_line_h / 7, 6, 18);
-
+    int rad = smt_clamp(ref_line_h / 7, 4, 16);
     uint8_t *horiz = visited;
     memset(horiz, 0, area);
     for (int py = 0; py < ph; py++) {
@@ -488,11 +445,8 @@ SMTRegionStyle smt_clean_text_block_rgba(
         }
     }
 
-    /* Clip dilation strictly to core+halo zone so curved outer bubble walls are never bitten */
     for (size_t i = 0; i < area; i++) {
-        if (core_zone[i] == 0) {
-            dilated[i] = 0;
-        }
+        if (core_zone[i] == 0) dilated[i] = 0;
     }
     for (int px = 0; px < pw; px++) {
         dilated[px] = 0;
@@ -503,7 +457,6 @@ SMTRegionStyle smt_clean_text_block_rgba(
         dilated[py * pw + (pw - 1)] = 0;
     }
 
-    /* 8. Seed masked pixels with per-row background interpolation + 36-pass harmonic PDE diffusion */
     for (int py = 1; py < ph - 1; py++) {
         uint8_t *row = rgba + (size_t)(y0 + py) * (size_t)bytes_per_row;
         int lr = row_lr_rgb[py * 6 + 0], lg = row_lr_rgb[py * 6 + 1], lb = row_lr_rgb[py * 6 + 2];
@@ -544,4 +497,338 @@ SMTRegionStyle smt_clean_text_block_rgba(
     free(queue);
     free(row_lr_rgb);
     return style;
+}
+
+/* ======================== 2D FLOOD-FILL EXACT BUBBLE INTERIOR & INSCRIBED FRAME ======================== */
+
+SMTBubbleMetrics smt_detect_and_clean_bubble_rgba(
+    uint8_t *rgba,
+    int img_w,
+    int img_h,
+    int bytes_per_row,
+    SMTIntRect union_rect,
+    const SMTIntRect *line_rects,
+    int line_count
+) {
+    SMTRegionStyle st = smt_clean_text_block_rgba(rgba, img_w, img_h, bytes_per_row, union_rect, line_rects, line_count);
+
+    SMTBubbleMetrics out;
+    memset(&out, 0, sizeof(out));
+    out.bg_r = st.bg_r;
+    out.bg_g = st.bg_g;
+    out.bg_b = st.bg_b;
+    out.is_dark_bg = st.is_dark_bg;
+    out.has_closed_bubble = 0;
+
+    /* Default fallback placement around original union_rect */
+    int def_w = smt_clamp((union_rect.w * 116) / 100, 60, img_w - 8);
+    int def_h = smt_clamp((union_rect.h * 130) / 100, 28, img_h - 8);
+    out.box_x = smt_clamp(union_rect.x + (union_rect.w - def_w) / 2, 4, img_w - 4 - def_w);
+    out.box_y = smt_clamp(union_rect.y + (union_rect.h - def_h) / 2, 4, img_h - 4 - def_h);
+    out.box_w = def_w;
+    out.box_h = def_h;
+    out.bubble_left = out.box_x;
+    out.bubble_right = out.box_x + out.box_w;
+    out.bubble_top = out.box_y;
+    out.bubble_bottom = out.box_y + out.box_h;
+
+    if (!rgba || img_w <= 16 || img_h <= 16 || union_rect.w <= 4 || union_rect.h <= 4) {
+        return out;
+    }
+
+    int pad_x = smt_clamp((union_rect.w * 85) / 100, 72, 240);
+    int pad_y = smt_clamp((union_rect.h * 95) / 100, 64, 240);
+    int rx0 = smt_clamp(union_rect.x - pad_x, 0, img_w - 1);
+    int ry0 = smt_clamp(union_rect.y - pad_y, 0, img_h - 1);
+    int rx1 = smt_clamp(union_rect.x + union_rect.w + pad_x, 1, img_w);
+    int ry1 = smt_clamp(union_rect.y + union_rect.h + pad_y, 1, img_h);
+
+    int rw = rx1 - rx0;
+    int rh = ry1 - ry0;
+    size_t r_area = (size_t)rw * (size_t)rh;
+    if (rw <= 12 || rh <= 12 || r_area > 1800000) {
+        return out;
+    }
+
+    uint8_t *bmask = (uint8_t *)calloc(r_area, 1);
+    int32_t *bfs = (int32_t *)malloc(r_area * sizeof(int32_t));
+    if (!bmask || !bfs) {
+        free(bmask);
+        free(bfs);
+        return out;
+    }
+
+    int qh = 0, qt = 0;
+    const SMTIntRect *seeds = (line_rects && line_count > 0) ? line_rects : &union_rect;
+    int seed_cnt = (line_rects && line_count > 0) ? line_count : 1;
+
+    int seed_r_sum = 0, seed_g_sum = 0, seed_b_sum = 0, seed_valid = 0;
+    for (int i = 0; i < seed_cnt; i++) {
+        int sx = smt_clamp(seeds[i].x + seeds[i].w / 2, rx0 + 1, rx1 - 2) - rx0;
+        int sy = smt_clamp(seeds[i].y + seeds[i].h / 2, ry0 + 1, ry1 - 2) - ry0;
+        const uint8_t *p = rgba + (size_t)(ry0 + sy) * (size_t)bytes_per_row + (rx0 + sx) * 4;
+        if (smt_max3(smt_abs((int)p[0] - st.bg_r), smt_abs((int)p[1] - st.bg_g), smt_abs((int)p[2] - st.bg_b)) <= 42) {
+            int idx = sy * rw + sx;
+            if (!bmask[idx]) {
+                bmask[idx] = 1;
+                bfs[qt++] = idx;
+                seed_r_sum += p[0]; seed_g_sum += p[1]; seed_b_sum += p[2];
+                seed_valid++;
+            }
+        }
+    }
+    if (qt == 0) {
+        int sx = smt_clamp(union_rect.x + union_rect.w / 2, rx0 + 1, rx1 - 2) - rx0;
+        int sy = smt_clamp(union_rect.y + union_rect.h / 2, ry0 + 1, ry1 - 2) - ry0;
+        bmask[sy * rw + sx] = 1;
+        bfs[qt++] = sy * rw + sx;
+    }
+
+    int ref_r = seed_valid ? (seed_r_sum / seed_valid) : st.bg_r;
+    int ref_g = seed_valid ? (seed_g_sum / seed_valid) : st.bg_g;
+    int ref_b = seed_valid ? (seed_b_sum / seed_valid) : st.bg_b;
+
+    int touched_left = 0, touched_right = 0, touched_top = 0, touched_bot = 0;
+    int min_bx = rw, max_bx = 0, min_by = rh, max_by = 0;
+
+    while (qh < qt) {
+        int cur = bfs[qh++];
+        int cy = cur / rw;
+        int cx = cur - cy * rw;
+
+        if (cx < min_bx) min_bx = cx;
+        if (cx > max_bx) max_bx = cx;
+        if (cy < min_by) min_by = cy;
+        if (cy > max_by) max_by = cy;
+
+        if (cx == 0 && rx0 > 2) touched_left++;
+        if (cx == rw - 1 && rx1 < img_w - 2) touched_right++;
+        if (cy == 0 && ry0 > 2) touched_top++;
+        if (cy == rh - 1 && ry1 < img_h - 2) touched_bot++;
+
+        const uint8_t *pcur = rgba + (size_t)(ry0 + cy) * (size_t)bytes_per_row + (rx0 + cx) * 4;
+        const int dx[4] = {-1, 1, 0, 0};
+        const int dy[4] = {0, 0, -1, 1};
+        for (int d = 0; d < 4; d++) {
+            int nx = cx + dx[d], ny = cy + dy[d];
+            if (nx < 0 || nx >= rw || ny < 0 || ny >= rh) continue;
+            int nidx = ny * rw + nx;
+            if (bmask[nidx]) continue;
+
+            const uint8_t *pn = rgba + (size_t)(ry0 + ny) * (size_t)bytes_per_row + (rx0 + nx) * 4;
+            int step_diff = smt_max3(smt_abs((int)pn[0] - (int)pcur[0]),
+                                     smt_abs((int)pn[1] - (int)pcur[1]),
+                                     smt_abs((int)pn[2] - (int)pcur[2]));
+            int glob_diff = smt_max3(smt_abs((int)pn[0] - ref_r),
+                                     smt_abs((int)pn[1] - ref_g),
+                                     smt_abs((int)pn[2] - ref_b));
+            if (step_diff <= 20 && glob_diff <= 38) {
+                bmask[nidx] = 1;
+                bfs[qt++] = nidx;
+            }
+        }
+    }
+
+    int flooded_count = qt;
+    int leak_edges = (touched_left > 14 ? 1 : 0) + (touched_right > 14 ? 1 : 0) +
+                     (touched_top > 18 ? 1 : 0) + (touched_bot > 18 ? 1 : 0);
+
+    /* Validate closed speech bubble (note: a seam-cut slice on newxtoon5.com may touch img top y==0 or img bottom y==img_h,
+     * which we already excluded via `ry0 > 2` and `ry1 < img_h - 2`!) */
+    int bubble_w = max_bx - min_bx + 1;
+    int bubble_h = max_by - min_by + 1;
+    int is_valid_bubble = (leak_edges == 0) &&
+                          (flooded_count * 100 < (int)r_area * 82) &&
+                          (bubble_w >= (union_rect.w * 88) / 100) &&
+                          (bubble_h >= (union_rect.h * 85) / 100) &&
+                          (bubble_w <= (img_w * 90) / 100);
+
+    if (!is_valid_bubble) {
+        free(bmask);
+        free(bfs);
+        return out;
+    }
+
+    /* Extra Spotless Interior Wipe: Fill any small un-flooded islands (stray punctuation/specks < 420px)
+     * strictly enclosed inside the closed speech bubble (at least 3px away from outer non-bubble background)! */
+    uint8_t *ext_vis = (uint8_t *)calloc(r_area, 1);
+    if (ext_vis) {
+        int eqh = 0, eqt = 0;
+        for (int py = 0; py < rh; py++) {
+            for (int px = 0; px < rw; px++) {
+                if (px != 0 && px != rw - 1 && py != 0 && py != rh - 1) continue;
+                int idx = py * rw + px;
+                if (!bmask[idx] && !ext_vis[idx]) {
+                    ext_vis[idx] = 1;
+                    bfs[eqt++] = idx;
+                }
+            }
+        }
+        while (eqh < eqt) {
+            int cur = bfs[eqh++];
+            int cy = cur / rw;
+            int cx = cur - cy * rw;
+            const int dx[4] = {-1, 1, 0, 0};
+            const int dy[4] = {0, 0, -1, 1};
+            for (int d = 0; d < 4; d++) {
+                int nx = cx + dx[d], ny = cy + dy[d];
+                if (nx >= 0 && nx < rw && ny >= 0 && ny < rh) {
+                    int nidx = ny * rw + nx;
+                    if (!bmask[nidx] && !ext_vis[nidx]) {
+                        ext_vis[nidx] = 1;
+                        bfs[eqt++] = nidx;
+                    }
+                }
+            }
+        }
+        /* Any pixel with bmask[idx] == 0 && ext_vis[idx] == 0 is an enclosed interior island inside the bubble! */
+        int wiped_any = 0;
+        for (int py = min_by + 2; py <= max_by - 2; py++) {
+            uint8_t *row = rgba + (size_t)(ry0 + py) * (size_t)bytes_per_row;
+            for (int px = min_bx + 2; px <= max_bx - 2; px++) {
+                int idx = py * rw + px;
+                if (!bmask[idx] && !ext_vis[idx]) {
+                    /* Ensure >= 2px clearance from exterior wall */
+                    if (!ext_vis[(py - 2) * rw + px] && !ext_vis[(py + 2) * rw + px] &&
+                        !ext_vis[py * rw + (px - 2)] && !ext_vis[py * rw + (px + 2)]) {
+                        bmask[idx] = 1;
+                        uint8_t *p = row + (rx0 + px) * 4;
+                        p[0] = (uint8_t)ref_r;
+                        p[1] = (uint8_t)ref_g;
+                        p[2] = (uint8_t)ref_b;
+                        wiped_any = 1;
+                    }
+                }
+            }
+        }
+        if (wiped_any) {
+            /* Brief 8-pass smoothing on newly filled specks */
+            for (int it = 0; it < 8; it++) {
+                for (int py = min_by + 2; py <= max_by - 2; py++) {
+                    uint8_t *row = rgba + (size_t)(ry0 + py) * (size_t)bytes_per_row;
+                    uint8_t *rup = rgba + (size_t)(ry0 + py - 1) * (size_t)bytes_per_row;
+                    uint8_t *rdn = rgba + (size_t)(ry0 + py + 1) * (size_t)bytes_per_row;
+                    for (int px = min_bx + 2; px <= max_bx - 2; px++) {
+                        int idx = py * rw + px;
+                        if (bmask[idx] && !ext_vis[idx]) {
+                            int off = (rx0 + px) * 4;
+                            /* Only smooth interior island pixels */
+                            if (!ext_vis[idx]) {
+                                uint8_t *p = row + off;
+                                const uint8_t *pu = rup + off, *pd = rdn + off, *pl = p - 4, *pr = p + 4;
+                                int d = smt_max3(smt_abs((int)p[0] - (int)pl[0]), smt_abs((int)p[1] - (int)pl[1]), smt_abs((int)p[2] - (int)pl[2]));
+                                if (d > 2) {
+                                    p[0] = (uint8_t)(((int)pu[0] + (int)pd[0] + (int)pl[0] + (int)pr[0] + 2) >> 2);
+                                    p[1] = (uint8_t)(((int)pu[1] + (int)pd[1] + (int)pl[1] + (int)pr[1] + 2) >> 2);
+                                    p[2] = (uint8_t)(((int)pu[2] + (int)pd[2] + (int)pl[2] + (int)pr[2] + 2) >> 2);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        free(ext_vis);
+    }
+
+    /* Compute longest continuous horizontal interior run [row_l[py] .. row_r[py]] per row to clip side tails */
+    int *row_l = (int *)malloc((size_t)rh * sizeof(int));
+    int *row_r = (int *)malloc((size_t)rh * sizeof(int));
+    if (!row_l || !row_r) {
+        free(row_l); free(row_r); free(bmask); free(bfs);
+        return out;
+    }
+
+    int max_row_span = 0;
+    for (int py = 0; py < rh; py++) {
+        int best_l = 0, best_r = -1;
+        int cur_l = -1;
+        for (int px = 0; px < rw; px++) {
+            if (bmask[py * rw + px]) {
+                if (cur_l < 0) cur_l = px;
+                if (px - cur_l > best_r - best_l) {
+                    best_l = cur_l;
+                    best_r = px;
+                }
+            } else {
+                cur_l = -1;
+            }
+        }
+        row_l[py] = best_l;
+        row_r[py] = best_r;
+        int sp = best_r >= best_l ? (best_r - best_l + 1) : 0;
+        if (sp > max_row_span) max_row_span = sp;
+    }
+
+    /* Trim narrow vertical speech tails (< 44% of max bubble width) at top and bottom */
+    int body_top = min_by, body_bot = max_by;
+    int min_body_span = (max_row_span * 44) / 100;
+    while (body_top < max_by && (row_r[body_top] - row_l[body_top] + 1) < min_body_span) body_top++;
+    while (body_bot > body_top && (row_r[body_bot] - row_l[body_bot] + 1) < min_body_span) body_bot--;
+
+    int body_h = body_bot - body_top + 1;
+    if (body_h >= 16 && max_row_span >= 28) {
+        /* Find maximum-area inscribed rectangle inside the curved bubble contour [body_top .. body_bot]!
+         * Safe inner padding keeps text comfortably clear of the black bubble border. */
+        int pad_in_x = smt_clamp(max_row_span / 15, 5, 16);
+        int pad_in_y = smt_clamp(body_h / 15, 4, 14);
+
+        int t_top = smt_clamp(body_top + pad_in_y, 0, rh - 1);
+        int t_bot = smt_clamp(body_bot - pad_in_y, t_top, rh - 1);
+        int avail_h = t_bot - t_top + 1;
+
+        int best_x = rx0 + min_bx + pad_in_x;
+        int best_y = ry0 + t_top;
+        int best_w = smt_clamp(max_row_span - 2 * pad_in_x, 36, img_w - 8);
+        int best_h = smt_clamp(avail_h, 20, img_h - 8);
+        int64_t best_score = 0;
+
+        /* Sweep candidate vertical bands centered near bubble body center to maximize usable inscribed area */
+        int step_y = avail_h > 80 ? 3 : 2;
+        int body_mid_y = (t_top + t_bot) / 2;
+        for (int y_a = t_top; y_a <= t_bot - 14; y_a += step_y) {
+            int max_l = 0;
+            int min_r = rw - 1;
+            for (int y_b = y_a; y_b <= t_bot; y_b++) {
+                if (row_r[y_b] < row_l[y_b]) break;
+                if (row_l[y_b] > max_l) max_l = row_l[y_b];
+                if (row_r[y_b] < min_r) min_r = row_r[y_b];
+                int cand_h = y_b - y_a + 1;
+                if (cand_h < (avail_h * 45) / 100) continue;
+                int cand_w = (min_r - max_l + 1) - 2 * pad_in_x;
+                if (cand_w < 36) break;
+
+                /* Favor large area AND close vertical centering inside the speech bubble */
+                int cand_mid = (y_a + y_b) / 2;
+                int center_pen = smt_abs(cand_mid - body_mid_y);
+                int64_t area_val = (int64_t)cand_w * (int64_t)cand_h;
+                int64_t score = area_val - (int64_t)center_pen * (int64_t)cand_w;
+                if (score > best_score) {
+                    best_score = score;
+                    best_x = rx0 + max_l + pad_in_x;
+                    best_y = ry0 + y_a;
+                    best_w = cand_w;
+                    best_h = cand_h;
+                }
+            }
+        }
+
+        if (best_score > 0) {
+            out.has_closed_bubble = 1;
+            out.box_x = smt_clamp(best_x, 4, img_w - 4 - best_w);
+            out.box_y = smt_clamp(best_y, 4, img_h - 4 - best_h);
+            out.box_w = best_w;
+            out.box_h = best_h;
+            out.bubble_left = rx0 + min_bx;
+            out.bubble_right = rx0 + max_bx;
+            out.bubble_top = ry0 + body_top;
+            out.bubble_bottom = ry0 + body_bot;
+        }
+    }
+
+    free(row_l);
+    free(row_r);
+    free(bmask);
+    free(bfs);
+    return out;
 }

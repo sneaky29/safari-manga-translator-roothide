@@ -249,6 +249,23 @@ static const char kSMTAttachedControllerKey = 0;
         return;
     }
 
+    if ([action isEqualToString:@"translateTexts"]) {
+        NSArray *rawTexts = [body[@"texts"] isKindOfClass:[NSArray class]] ? body[@"texts"] : @[];
+        SMTSettingsManager *snap = [[SMTSettingsManager shared] snapshotCopy];
+        [[SMTTranslatorService shared] translatePlainTexts:rawTexts
+                                                  settings:snap
+                                                completion:^(NSArray<NSString *> * _Nullable translations, NSString * _Nullable err) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (translations) {
+                    replyHandler(@{@"ok": @YES, @"translations": translations}, nil);
+                } else {
+                    replyHandler(@{@"ok": @NO, @"error": err ?: @"Dịch tiêu đề thất bại."}, nil);
+                }
+            });
+        }];
+        return;
+    }
+
     if ([action isEqualToString:@"translateImageBatch"]) {
         WKWebView *wv = message.webView;
         if (wv) {
