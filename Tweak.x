@@ -17,6 +17,7 @@ static const char kSMTAttachedControllerKey = 0;
 
 @implementation SMTBridgeHandler {
     NSString *_cachedScriptSource;
+    NSString *_earlyCSSPolyfillSource;
 }
 
 + (instancetype)shared {
@@ -34,6 +35,91 @@ static const char kSMTAttachedControllerKey = 0;
         _cachedScriptSource = [[NSString alloc] initWithBytes:kSMTUserScriptJS
                                                        length:kSMTUserScriptJSLen
                                                      encoding:NSUTF8StringEncoding];
+        _earlyCSSPolyfillSource =
+            @"(function(){"
+            @"if(window!==window.top||window.__SMT_MQ_POLYFILL__)return;"
+            @"if(window.matchMedia&&window.matchMedia('(width >= 1px)').matches)return;"
+            @"window.__SMT_MQ_POLYFILL__=true;"
+            @"var rescue=document.createElement('style');"
+            @"rescue.id='smt-early-mq-rescue';"
+            @"rescue.textContent='"
+            @"@media (min-width:48rem){.md\\\\:hidden,[data-mobile-comic-feed]{display:none!important}main.md\\\\:block,.md\\\\:block{display:block!important}.md\\\\:flex{display:flex!important}.md\\\\:inline-flex{display:inline-flex!important}.md\\\\:grid{display:grid!important}.md\\\\:inline{display:inline!important}}"
+            @"@media (max-width:767px){body.immersive-mobile{overscroll-behavior:none;background:#101014;overflow:hidden}body.immersive-mobile>.related-sites,body.immersive-mobile>.site-footer{display:none!important}body.immersive-mobile>.site-header{z-index:40;padding-top:env(safe-area-inset-top);color:#fff;background:0 0;border-color:transparent;position:fixed;inset:0 0 auto}body.immersive-mobile .mobile-comic-feed{height:100vh;height:100dvh;overflow-y:auto;scroll-snap-type:y mandatory}body.immersive-mobile .mobile-comic-stage,body.immersive-mobile .mobile-related-comic{height:100%;scroll-snap-align:start;scroll-snap-stop:always}body.immersive-mobile .mobile-cover-ad{position:absolute;inset:0 0 auto;z-index:8}}"
+            @"';"
+            @"(document.head||document.documentElement).appendChild(rescue);"
+            @"function adjBound(val,isStrict,isMin){"
+            @"var v=val.trim();if(!isStrict)return v;"
+            @"var num=parseFloat(v),u=v.replace(/^[0-9.]+/,'').trim();"
+            @"if(isNaN(num)||(u!=='px'&&u!=='rem'&&u!=='em'))return v;"
+            @"var d=u==='px'?0.02:0.001;"
+            @"return (isMin?(num+d):Math.max(0,num-d))+u;"
+            @"}"
+            @"function hasRangeMQ(css){return /@media[^{]*(?:width|height)\\s*(?:>=|<=|>|<)|(?:px|rem|em)\\s*(?:<=|<|>=|>)\\s*(?:width|height)/i.test(css);}"
+            @"function rewriteCSS(css,baseHref){"
+            @"var out=css;"
+            @"if(baseHref){out=out.replace(/url\\(\\s*(['\"]?)([^)'\"]+)\\1\\s*\\)/g,function(m,q,u){"
+            @"var t=u.trim();if(!t||/^(?:data:|blob:|#|https?:|\\/)/i.test(t))return m;"
+            @"try{return 'url('+q+new URL(t,baseHref).href+q+')';}catch(_){return m;}"
+            @"});}"
+            @"out=out.replace(/\\(\\s*([0-9.]+\\s*(?:px|rem|em))\\s*(<=|<)\\s*(width|height)\\s*(<=|<)\\s*([0-9.]+\\s*(?:px|rem|em))\\s*\\)/gi,function(_,v1,op1,p,op2,v2){"
+            @"return '(min-'+p.toLowerCase()+':'+adjBound(v1,op1==='<',true)+') and (max-'+p.toLowerCase()+':'+adjBound(v2,op2==='<',false)+')';"
+            @"});"
+            @"out=out.replace(/\\(\\s*([0-9.]+\\s*(?:px|rem|em))\\s*(<=|<|>=|>)\\s*(width|height)\\s*\\)/gi,function(_,v,op,p){"
+            @"var isMin=(op==='<='||op==='<');var strict=(op==='<'||op==='>');"
+            @"return '('+(isMin?'min-':'max-')+p.toLowerCase()+':'+adjBound(v,strict,isMin)+')';"
+            @"});"
+            @"out=out.replace(/\\(\\s*(width|height)\\s*(>=|<=|>|<)\\s*([^)]+?)\\s*\\)/gi,function(m,p,op,v){"
+            @"var isMin=(op==='>='||op==='>');var strict=(op==='>'||op==='<');"
+            @"return '('+(isMin?'min-':'max-')+p.toLowerCase()+':'+adjBound(v,strict,isMin)+')';"
+            @"});"
+            @"return out;"
+            @"}"
+            @"var doneLinks=new WeakSet(),doneStyles=new WeakSet();"
+            @"function applyPatchedLink(link,cssText,href){"
+            @"if(!cssText||!hasRangeMQ(cssText))return;"
+            @"var fixed=rewriteCSS(cssText,href);"
+            @"var st=document.createElement('style');"
+            @"st.setAttribute('data-smt-mq-patched',href||'inline');"
+            @"st.textContent=fixed;"
+            @"if(link.parentNode)link.parentNode.insertBefore(st,link.nextSibling);"
+            @"else(document.head||document.documentElement).appendChild(st);"
+            @"if(rescue&&rescue.parentNode)rescue.parentNode.removeChild(rescue);"
+            @"}"
+            @"function processLink(link){"
+            @"if(!link||doneLinks.has(link))return;"
+            @"var rel=(link.getAttribute('rel')||'').toLowerCase();"
+            @"if(rel.indexOf('stylesheet')===-1)return;"
+            @"var href=link.href;if(!href)return;"
+            @"doneLinks.add(link);"
+            @"fetch(href,{credentials:'same-origin'}).then(function(r){if(!r.ok)throw new Error('http');return r.text();}).then(function(txt){applyPatchedLink(link,txt,href);}).catch(function(){"
+            @"var br=window.webkit&&window.webkit.messageHandlers&&window.webkit.messageHandlers.smtBridge;"
+            @"if(br)br.postMessage({action:'fetchStylesheet',url:href,pageUrl:location.href}).then(function(res){if(res&&res.ok&&res.css)applyPatchedLink(link,res.css,href);}).catch(function(){});"
+            @"});"
+            @"}"
+            @"function processStyle(st){"
+            @"if(!st||doneStyles.has(st)||st.id==='smt-early-mq-rescue'||st.hasAttribute('data-smt-mq-patched'))return;"
+            @"var txt=st.textContent||'';if(!txt)return;"
+            @"doneStyles.add(st);"
+            @"if(hasRangeMQ(txt))st.textContent=rewriteCSS(txt,location.href);"
+            @"}"
+            @"function scanAll(){"
+            @"var ls=document.querySelectorAll('link[rel~=\"stylesheet\"],link[rel=\"stylesheet\"]');"
+            @"for(var i=0;i<ls.length;i++)processLink(ls[i]);"
+            @"var ss=document.querySelectorAll('style');"
+            @"for(var j=0;j<ss.length;j++)processStyle(ss[j]);"
+            @"}"
+            @"var mo=new MutationObserver(function(muts){"
+            @"for(var i=0;i<muts.length;i++){var ns=muts[i].addedNodes;"
+            @"for(var k=0;k<ns.length;k++){var n=ns[k];if(!n||n.nodeType!==1)continue;"
+            @"if(n.tagName==='LINK')processLink(n);"
+            @"else if(n.tagName==='STYLE')processStyle(n);"
+            @"else if(n.querySelectorAll){var sub=n.querySelectorAll('link,style');for(var m=0;m<sub.length;m++){if(sub[m].tagName==='LINK')processLink(sub[m]);else processStyle(sub[m]);}}"
+            @"}}});"
+            @"mo.observe(document.documentElement,{childList:true,subtree:true});"
+            @"scanAll();"
+            @"document.addEventListener('DOMContentLoaded',scanAll,{once:true});"
+            @"window.addEventListener('load',function(){scanAll();setTimeout(function(){mo.disconnect();},4000);},{once:true});"
+            @"})();";
     }
     return self;
 }
@@ -54,6 +140,13 @@ static const char kSMTAttachedControllerKey = 0;
 
     @try {
         WKContentWorld *world = [WKContentWorld defaultClientWorld];
+        if (_earlyCSSPolyfillSource.length > 0) {
+            WKUserScript *earlyCSS = [[WKUserScript alloc] initWithSource:_earlyCSSPolyfillSource
+                                                            injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+                                                         forMainFrameOnly:YES
+                                                           inContentWorld:world];
+            [ucc addUserScript:earlyCSS];
+        }
         WKUserScript *script = [[WKUserScript alloc] initWithSource:_cachedScriptSource
                                                       injectionTime:WKUserScriptInjectionTimeAtDocumentEnd
                                                    forMainFrameOnly:YES
@@ -202,6 +295,35 @@ static const char kSMTAttachedControllerKey = 0;
                 }
             });
         }];
+        return;
+    }
+
+    if ([action isEqualToString:@"fetchStylesheet"]) {
+        NSString *cssURLStr = [body[@"url"] isKindOfClass:[NSString class]] ? body[@"url"] : @"";
+        NSURL *cssURL = [NSURL URLWithString:cssURLStr];
+        if (!cssURL || (![cssURL.scheme.lowercaseString isEqualToString:@"https"] && ![cssURL.scheme.lowercaseString isEqualToString:@"http"])) {
+            replyHandler(@{@"ok": @NO}, nil);
+            return;
+        }
+        NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:cssURL
+                                                           cachePolicy:NSURLRequestReturnCacheDataElseLoad
+                                                       timeoutInterval:12.0];
+        [req setValue:@"text/css,*/*;q=0.1" forHTTPHeaderField:@"Accept"];
+        if (pageUrl.length > 0) {
+            [req setValue:pageUrl forHTTPHeaderField:@"Referer"];
+        }
+        [[[NSURLSession sharedSession] dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+            NSString *cssText = (data.length > 0 && !err)
+                ? ([[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] ?: [[NSString alloc] initWithData:data encoding:NSISOLatin1StringEncoding])
+                : nil;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (cssText.length > 0) {
+                    replyHandler(@{@"ok": @YES, @"css": cssText}, nil);
+                } else {
+                    replyHandler(@{@"ok": @NO}, nil);
+                }
+            });
+        }] resume];
         return;
     }
 

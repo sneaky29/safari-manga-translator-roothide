@@ -1041,6 +1041,9 @@
   const TITLE_CACHE_STORAGE_KEY = 'smt_vi_title_cache_v1';
   const titleTranslationCache = new Map();
   const translatedTitleElements = new Set();
+  const translatedTextNodes = new Set();
+  const origTextByNode = new WeakMap();
+  const viTextByNode = new WeakMap();
   let titlesTranslating = false;
   let autoTitleTimer = null;
   let titleMutationObserver = null;
@@ -1117,8 +1120,53 @@
     '백합': 'Bách hợp (GL)',
     '보이즈러브': 'Đam mỹ (BL)',
     '이세계': 'Dị giới',
+    '차원이동': 'Xuyên không',
+    '이세계/차원이동': 'Dị giới/Xuyên không',
     '회귀': 'Trùng sinh',
     '복수': 'Báo thù',
+    '복수극': 'Báo thù',
+    '로맨스판타지': 'Ngôn tình Fantasy',
+    '로맨틱코미디': 'Hài lãng mạn',
+    '완결로맨스': 'Ngôn tình Full',
+    '성장물': 'Trưởng thành',
+    '성장': 'Trưởng thành',
+    '소설원작': 'Chuyển thể Novel',
+    '왕족/귀족': 'Hoàng gia/Quý tộc',
+    '왕족': 'Hoàng gia',
+    '귀족': 'Quý tộc',
+    '다정남': 'Nam dịu dàng',
+    '능글남': 'Nam ranh mãnh',
+    '능력남': 'Nam tài năng',
+    '능력녀': 'Nữ tài năng',
+    '순정남': 'Nam chung tình',
+    '후회남': 'Nam truy thê',
+    '집착남': 'Nam chiếm hữu',
+    '계략남': 'Nam mưu mô',
+    '냉정남': 'Nam lạnh lùng',
+    '연하남': 'Phi công trẻ',
+    '절륜남': 'Nam sung mãn',
+    '상처녀': 'Nữ tổn thương',
+    '외유내강': 'Ngoại nhu nội cương',
+    '걸크러시': 'Nữ cường',
+    '악역여주인공': 'Ác nữ',
+    '먼치킨': 'Bá đạo (OP)',
+    '달달물': 'Ngọt sủng',
+    '감성': 'Cảm xúc',
+    '힐링': 'Chữa lành',
+    '자극적인': 'Kịch tính',
+    '고자극드라마': 'Drama căng',
+    '피카레스크': 'Phản anh hùng',
+    '빌런': 'Phản diện',
+    '서스펜스': 'Hồi hộp',
+    '아포칼립스': 'Tận thế',
+    'SF': 'Viễn tưởng (SF)',
+    '무림': 'Võ lâm',
+    '마교': 'Ma giáo',
+    '정통': 'Chính thống',
+    '노력': 'Nỗ lực',
+    '조력자': 'Trợ thủ',
+    '여대생': 'Nữ sinh ĐH',
+    '여교수': 'Nữ giáo sư',
     '밀프': 'MILF',
     '유부녀': 'Vợ người ta',
     '오피스': 'Công sở',
@@ -1129,13 +1177,32 @@
     '이종족': 'Dị tộc',
     '첫 화 보기': 'Đọc từ Chap 1',
     '첫화보기': 'Đọc từ Chap 1',
+    '첫 화부터': 'Từ Chap 1',
     '이어보기': 'Đọc tiếp',
+    '더 보기': 'Xem thêm',
+    '접기': 'Thu gọn',
+    '정식판 보기': 'Bản gốc',
     '회차 목록': 'Danh sách chap',
+    '회차': 'DS Chap',
     '목록': 'Mục lục',
     '이전화': 'Chap trước',
     '다음화': 'Chap sau',
+    '이전': 'Quay lại',
+    '좋아요': 'Thích',
+    '찜하기': 'Lưu truyện',
+    '찜': 'Lưu',
+    '공유': 'Chia sẻ',
     '댓글': 'Bình luận',
     '공지사항': 'Thông báo',
+    '상세 필터': 'Bộ lọc chi tiết',
+    '초기화': 'Đặt lại',
+    '요일': 'Lịch ra',
+    '장르': 'Thể loại',
+    '연재 상태': 'Tình trạng',
+    '플랫폼': 'Nền tảng',
+    '작품 목록': 'Danh sách truyện',
+    '비슷한 작품': 'Truyện tương tự',
+    '관련 사이트': 'Liên kết ngoài',
     '월': 'T2',
     '화': 'T3',
     '수': 'T4',
@@ -1192,6 +1259,12 @@
     if (/^에필로그$/.test(t)) return 'Kết (Epilogue)';
     if (/^(?:특별편|외전|번외)$/.test(t)) return 'Ngoại truyện';
 
+    // Selected filter count e.g. "1개 선택", "3개 선택", "더보기 +3"
+    m = t.match(/^(\d+)\s*개\s*선택$/);
+    if (m) return `Đã chọn ${m[1]}`;
+    m = t.match(/^더\s*보기\s*\+\s*(\d+)$/);
+    if (m) return `Xem thêm +${m[1]}`;
+
     // Total episodes / views / relative timestamps on newxtoon5.com
     m = t.match(/^총\s*(\d+)\s*(?:화|회|편)$/);
     if (m) return `Tổng ${m[1]} chap`;
@@ -1246,12 +1319,24 @@
         el.textContent = target;
       }
     }
+    for (const tn of translatedTextNodes) {
+      if (!tn || !tn.parentNode || !tn.parentNode.isConnected) continue;
+      const target = showOrig ? origTextByNode.get(tn) : viTextByNode.get(tn);
+      if (typeof target === 'string' && target.length > 0) {
+        tn.nodeValue = target;
+      }
+    }
   }
 
   const UI_BADGE_SELECTORS = [
     '.cover-shell span',
     'a.filter-chip',
     '[data-genre-filter]',
+    '[data-comics-filter-panel] summary',
+    '[data-comics-filter-panel] p',
+    '[data-comics-filter-panel] span',
+    '[data-comics-filter-panel] button',
+    '[data-comics-filter-panel] a',
     'a[href*="genre="]',
     'a[href*="category="]',
     'a.comic-link p',
@@ -1260,6 +1345,8 @@
     'nav a',
     'header a',
     'main h2',
+    'main strong',
+    'main span',
     'main button',
     'main a',
   ].join(', ');
@@ -1270,6 +1357,7 @@
     '.comic-description-copy',
     'a.comic-link:not([data-cover-ad]) h3',
     'a.comic-link:not([data-cover-ad]) h4',
+    'a.comic-link:not([data-cover-ad]) p',
     'a[href*="/comics/"]:not([data-cover-ad]) h3',
     'a[href*="/comics/"]:not([data-cover-ad]) h4',
     'a.chapter-item span',
@@ -1290,14 +1378,37 @@
     let count = 0;
     const nodes = document.querySelectorAll(UI_BADGE_SELECTORS);
     for (const el of nodes) {
-      if (!el || !el.isConnected || el.children.length > 0) continue;
+      if (!el || !el.isConnected) continue;
+      if (hostEl && (el === hostEl || hostEl.contains(el))) continue;
       if (el.closest && el.closest('[data-cover-ad], [data-ad-click]')) continue;
-      const raw = (el.dataset.smtOrigText || el.textContent || '').trim();
-      if (!raw || raw.length > 42 || !CJK_OR_HANGUL_RE.test(raw)) continue;
-      const instant = tryInstantPatternTranslate(raw);
-      if (instant && instant !== raw) {
-        applyTranslatedTextToLeafElement(el, instant, false);
-        count++;
+
+      if (el.children.length === 0) {
+        const raw = (el.dataset.smtOrigText || el.textContent || '').trim();
+        if (!raw || raw.length > 42 || !CJK_OR_HANGUL_RE.test(raw)) continue;
+        const instant = tryInstantPatternTranslate(raw);
+        if (instant && instant !== raw) {
+          applyTranslatedTextToLeafElement(el, instant, false);
+          count++;
+        }
+      } else {
+        // Handle buttons/headings that contain an <svg> icon or count <span> alongside a direct text node (e.g. "<svg/> 첫 화 보기")
+        for (const child of el.childNodes) {
+          if (child.nodeType !== 3) continue;
+          const origVal = origTextByNode.get(child) || child.nodeValue || '';
+          const trimmed = origVal.replace(/\s+/g, ' ').trim();
+          if (!trimmed || trimmed.length > 36 || !CJK_OR_HANGUL_RE.test(trimmed)) continue;
+          const instant = tryInstantPatternTranslate(trimmed);
+          if (instant && instant !== trimmed) {
+            if (!origTextByNode.has(child)) origTextByNode.set(child, origVal);
+            const leadWS = (origVal.match(/^\s*/) || [''])[0];
+            const trailWS = (origVal.match(/\s*$/) || [''])[0];
+            const finalStr = `${leadWS}${instant}${trailWS}`;
+            viTextByNode.set(child, finalStr);
+            translatedTextNodes.add(child);
+            if (!showingOriginal) child.nodeValue = finalStr;
+            count++;
+          }
+        }
       }
     }
     return count;
