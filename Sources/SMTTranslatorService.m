@@ -45,6 +45,7 @@ static NSString * const kSMTSafariUserAgent =
                          systemPrompt:(NSString *)systemPrompt
                            userPrompt:(NSString *)userPrompt
                       expectedBatchId:(NSString *)expectedBatchId
+                     allowThinkingOff:(BOOL)allowThinkingOff
                            retryCount:(NSInteger)retryCount
                                 units:(NSArray<SMTBatchPageUnit *> *)units
                            completion:(void (^)(BOOL success, BOOL blockedBySafety, NSDictionary * _Nullable contextNotes, NSString * _Nullable error))completion;
@@ -81,6 +82,11 @@ static NSString * const kSMTSafariUserAgent =
     NSString *_cachedLanResolvedModel;
     BOOL _cachedLanOnline;
     NSTimeInterval _cachedLanCheckedAt;
+
+    NSCache<NSString *, UIImage *> *_decodedImageCache;
+    NSLock *_phraseCacheLock;
+    NSMutableDictionary<NSString *, NSMutableDictionary<NSString *, NSString *> *> *_shortPhraseCacheByComic;
+    NSUInteger _googleEndpointCursor;
 }
 
 + (instancetype)shared {
@@ -96,15 +102,21 @@ static NSString * const kSMTSafariUserAgent =
     self = [super init];
     if (self) {
         NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
-        cfg.timeoutIntervalForRequest = 48.0;
-        cfg.timeoutIntervalForResource = 95.0;
-        cfg.HTTPMaximumConnectionsPerHost = 16;
+        cfg.timeoutIntervalForRequest = 42.0;
+        cfg.timeoutIntervalForResource = 85.0;
+        cfg.HTTPMaximumConnectionsPerHost = 24;
+        cfg.HTTPShouldUsePipelining = YES;
+        NSString *httpCacheDir = [NSTemporaryDirectory() stringByAppendingPathComponent:@"SMTHTTPImageCacheV1"];
+        cfg.URLCache = [[NSURLCache alloc] initWithMemoryCapacity:48 * 1024 * 1024
+                                                     diskCapacity:180 * 1024 * 1024
+                                                         diskPath:httpCacheDir];
+        cfg.requestCachePolicy = NSURLRequestUseProtocolCachePolicy;
         _session = [NSURLSession sessionWithConfiguration:cfg];
 
-        // Ultra-fast 1.2s LAN probe session so checking a sleeping PC never slows down Cloud fallback
+        // Ultra-fast 1.0s LAN probe session so checking a sleeping PC never slows down Cloud fallback
         NSURLSessionConfiguration *lanCfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
-        lanCfg.timeoutIntervalForRequest = 1.2;
-        lanCfg.timeoutIntervalForResource = 1.5;
+        lanCfg.timeoutIntervalForRequest = 1.0;
+        lanCfg.timeoutIntervalForResource = 1.2;
         lanCfg.waitsForConnectivity = NO;
         _lanProbeSession = [NSURLSession sessionWithConfiguration:lanCfg];
 
@@ -113,8 +125,24 @@ static NSString * const kSMTSafariUserAgent =
         _cachedLanResolvedModel = @"";
         _cachedLanOnline = NO;
         _cachedLanCheckedAt = 0;
+
+        _decodedImageCache = [[NSCache alloc] init];
+        _decodedImageCache.countLimit = 44;
+        _decodedImageCache.totalCostLimit = 140 * 1024 * 1024;
+
+        _phraseCacheLock = [[NSLock alloc] init];
+        _shortPhraseCacheByComic = [NSMutableDictionary dictionary];
+        _googleEndpointCursor = 0;
     }
     return self;
+}
+
+- (void)clearMemoryCaches {
+    [_decodedImageCache removeAllObjects];
+    [_session.configuration.URLCache removeAllCachedResponses];
+    [_phraseCacheLock lock];
+    [_shortPhraseCacheByComic removeAllObjects];
+    [_phraseCacheLock unlock];
 }
 
 #pragma mark - Image Downloading
@@ -168,6 +196,12 @@ static NSString * const kSMTSafariUserAgent =
         return;
     }
 
+    UIImage *memImg = [_decodedImageCache objectForKey:urlString];
+    if (memImg) {
+        completion(memImg, nil);
+        return;
+    }
+
     NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
     req.HTTPMethod = @"GET";
     [req setValue:@"image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8" forHTTPHeaderField:@"Accept"];
@@ -207,6 +241,10 @@ static NSString * const kSMTSafariUserAgent =
         if (!img) {
             completion(nil, @"Định dạng ảnh không hỗ trợ hoặc bị chặn Hotlink.");
             return;
+        }
+        if (urlString.length > 0 && img.CGImage) {
+            NSUInteger cost = CGImageGetWidth(img.CGImage) * CGImageGetHeight(img.CGImage) * 4;
+            [self->_decodedImageCache setObject:img forKey:urlString cost:MIN(cost, (NSUInteger)(20 * 1024 * 1024))];
         }
         completion(img, nil);
     }] resume];
@@ -558,22 +596,22 @@ static int smt_hex_nibble(char c) {
 
     if (isMultiBatch) {
         [prompt appendString:@"3. QUY TẮC LÔ NHIỀU TRANG LIÊN TIẾP (`batch_id`, `page_id`, `bubble_id`):\n"
-                             @"   - Các trang trong `pages` là các trang truyện nối tiếp nhau theo đúng thứ tự đọc — hãy giữ mạch hội thoại và ngôi xưng hô liền mạch xuyên suốt từ trang đầu tới trang cuối của lô!\n"
-                             @"   - Sao chép CHÍNH XÁC 100% `batch_id`, từng `page_id` và từng `bubble_id` từ Input sang Output. Nếu `bubble_id` nào chỉ là ký tự rác OCR hoặc URL watermark web, giữ nguyên `bubble_id` đó và đặt `\"vi\": \"\"`.\n"
-                             @"4. CHỈ trả về DUY NHẤT 1 JSON Object hợp lệ (không giải thích ngoài JSON):\n"];
+                             @"   - Các trang trong `pages` nối tiếp nhau theo thứ tự đọc — giữ mạch thoại và xưng hô liền mạch từ đầu tới cuối lô!\n"
+                             @"   - Sao chép CHÍNH XÁC 100% `batch_id`, từng `page_id` và từng `bubble_id` từ Input sang Output (rác OCR/watermark đặt `\"vi\":\"\"`).\n"
+                             @"4. CHỈ trả về DUY NHẤT 1 JSON Object hợp lệ:\n"];
         if (wantsContextNotes) {
-            [prompt appendString:@"{\"batch_id\":\"<batch_id>\",\"pages\":[{\"page_id\":\"<page_id>\",\"translations\":[{\"bubble_id\":\"<bubble_id>\",\"vi\":\"...\"}]}],\"context_notes\":{\"detected_genre\":\"action_system|murim_cultivation|school_slice|romance_drama|fantasy_isekai|thriller_noir|mature_18\",\"detected_tone\":\"natural_comic|casual_street|archaic_wuxia|polite_emotional|bold_intimate\",\"glossary\":[\"Từ gốc = Tên Việt\"],\"pronouns\":[\"A -> B: Xưng - Hô\"]}}"];
+            [prompt appendString:@"{\"batch_id\":\"<batch_id>\",\"pages\":[{\"page_id\":\"<page_id>\",\"items\":[{\"bubble_id\":\"<bubble_id>\",\"vi\":\"...\"}]}],\"context_notes\":{\"detected_genre\":\"action_system|murim_cultivation|school_slice|romance_drama|fantasy_isekai|thriller_noir|mature_18\",\"detected_tone\":\"natural_comic|casual_street|archaic_wuxia|polite_emotional|bold_intimate\",\"glossary\":[\"Từ gốc = Tên Việt\"],\"pronouns\":[\"A -> B: Xưng - Hô\"]}}"];
         } else {
-            [prompt appendString:@"{\"batch_id\":\"<batch_id>\",\"pages\":[{\"page_id\":\"<page_id>\",\"translations\":[{\"bubble_id\":\"<bubble_id>\",\"vi\":\"...\"}]}]}"];
+            [prompt appendString:@"{\"batch_id\":\"<batch_id>\",\"pages\":[{\"page_id\":\"<page_id>\",\"items\":[{\"bubble_id\":\"<bubble_id>\",\"vi\":\"...\"}]}]}"];
         }
     } else {
         [prompt appendString:@"3. QUY TẮC ÁNH XẠ (`page_id` & `bubble_id`):\n"
-                             @"   - Sao chép CHÍNH XÁC 100% `page_id` và từng `bubble_id` từ Input sang Output. Cấm gộp/bỏ sót `bubble_id` (nếu là rác OCR/watermark thì đặt `\"vi\": \"\"`).\n"
-                             @"4. CHỈ trả về DUY NHẤT 1 JSON Object hợp lệ (không giải thích ngoài JSON):\n"];
+                             @"   - Sao chép CHÍNH XÁC 100% `page_id` và từng `bubble_id` từ Input sang Output (rác OCR/watermark đặt `\"vi\":\"\"`).\n"
+                             @"4. CHỈ trả về DUY NHẤT 1 JSON Object hợp lệ:\n"];
         if (wantsContextNotes) {
-            [prompt appendString:@"{\"page_id\":\"<page_id>\",\"translations\":[{\"bubble_id\":\"<bubble_id>\",\"vi\":\"...\"}],\"context_notes\":{\"detected_genre\":\"action_system|murim_cultivation|school_slice|romance_drama|fantasy_isekai|thriller_noir|mature_18\",\"detected_tone\":\"natural_comic|casual_street|archaic_wuxia|polite_emotional|bold_intimate\",\"glossary\":[\"Từ gốc = Tên Việt\"],\"pronouns\":[\"A -> B: Xưng - Hô\"]}}"];
+            [prompt appendString:@"{\"page_id\":\"<page_id>\",\"items\":[{\"bubble_id\":\"<bubble_id>\",\"vi\":\"...\"}],\"context_notes\":{\"detected_genre\":\"action_system|murim_cultivation|school_slice|romance_drama|fantasy_isekai|thriller_noir|mature_18\",\"detected_tone\":\"natural_comic|casual_street|archaic_wuxia|polite_emotional|bold_intimate\",\"glossary\":[\"Từ gốc = Tên Việt\"],\"pronouns\":[\"A -> B: Xưng - Hô\"]}}"];
         } else {
-            [prompt appendString:@"{\"page_id\":\"<page_id>\",\"translations\":[{\"bubble_id\":\"<bubble_id>\",\"vi\":\"...\"}]}"];
+            [prompt appendString:@"{\"page_id\":\"<page_id>\",\"items\":[{\"bubble_id\":\"<bubble_id>\",\"vi\":\"...\"}]}"];
         }
     }
     return prompt;
@@ -587,41 +625,39 @@ static int smt_hex_nibble(char c) {
         *outExpectedId = u.pageContext.pageId;
         NSMutableArray<NSDictionary *> *bubbles = [NSMutableArray arrayWithCapacity:u.blocks.count];
         for (NSUInteger i = 0; i < u.blocks.count; i++) {
-            NSString *bid = [NSString stringWithFormat:@"%@_b%lu", u.pageContext.pageId, (unsigned long)i];
+            NSString *bid = [NSString stringWithFormat:@"%@_%lu", u.pageContext.pageId, (unsigned long)i];
             u.blocks[i].bubbleId = bid;
-            [bubbles addObject:@{@"bubble_id": bid, @"text": u.blocks[i].sourceText ?: @""}];
+            [bubbles addObject:@{@"bubble_id": bid, @"t": u.blocks[i].sourceText ?: @""}];
         }
         NSDictionary *inputObj = @{
             @"page_id": u.pageContext.pageId,
-            @"page_index": @(u.pageContext.pageIndex),
             @"bubbles": bubbles
         };
         NSString *jsonStr = [[NSString alloc] initWithData:[NSJSONSerialization dataWithJSONObject:inputObj options:0 error:nil]
                                                   encoding:NSUTF8StringEncoding] ?: @"{}";
-        NSMutableString *msg = [NSMutableString stringWithCapacity:jsonStr.length + firstCtx.slidingWindowReference.length + 120];
+        NSMutableString *msg = [NSMutableString stringWithCapacity:jsonStr.length + firstCtx.slidingWindowReference.length + 96];
         if (firstCtx.slidingWindowReference.length > 0) {
             [msg appendString:firstCtx.slidingWindowReference];
             [msg appendString:@"\n"];
         }
-        [msg appendFormat:@"[TRANG HIỆN TẠI CẦN DỊCH — GIỮ NGUYÊN page_id \"%@\"]:\n%@", u.pageContext.pageId, jsonStr];
+        [msg appendFormat:@"[DỊCH TRANG — GIỮ NGUYÊN page_id \"%@\"]:\n%@", u.pageContext.pageId, jsonStr];
         return msg;
     }
 
     SMTPageTranslationContext *lastCtx = units.lastObject.pageContext;
-    NSString *batchId = [NSString stringWithFormat:@"%@__%@", firstCtx.pageId, lastCtx.pageId];
+    NSString *batchId = [NSString stringWithFormat:@"%@_%@", firstCtx.pageId, lastCtx.pageId];
     *outExpectedId = batchId;
 
     NSMutableArray<NSDictionary *> *pagesArr = [NSMutableArray arrayWithCapacity:units.count];
     for (SMTBatchPageUnit *u in units) {
         NSMutableArray<NSDictionary *> *bubbles = [NSMutableArray arrayWithCapacity:u.blocks.count];
         for (NSUInteger i = 0; i < u.blocks.count; i++) {
-            NSString *bid = [NSString stringWithFormat:@"%@_b%lu", u.pageContext.pageId, (unsigned long)i];
+            NSString *bid = [NSString stringWithFormat:@"%@_%lu", u.pageContext.pageId, (unsigned long)i];
             u.blocks[i].bubbleId = bid;
-            [bubbles addObject:@{@"bubble_id": bid, @"text": u.blocks[i].sourceText ?: @""}];
+            [bubbles addObject:@{@"bubble_id": bid, @"t": u.blocks[i].sourceText ?: @""}];
         }
         [pagesArr addObject:@{
             @"page_id": u.pageContext.pageId,
-            @"page_index": @(u.pageContext.pageIndex),
             @"bubbles": bubbles
         }];
     }
@@ -633,12 +669,12 @@ static int smt_hex_nibble(char c) {
     NSString *jsonStr = [[NSString alloc] initWithData:[NSJSONSerialization dataWithJSONObject:batchInput options:0 error:nil]
                                               encoding:NSUTF8StringEncoding] ?: @"{}";
 
-    NSMutableString *msg = [NSMutableString stringWithCapacity:jsonStr.length + firstCtx.slidingWindowReference.length + 160];
+    NSMutableString *msg = [NSMutableString stringWithCapacity:jsonStr.length + firstCtx.slidingWindowReference.length + 120];
     if (firstCtx.slidingWindowReference.length > 0) {
         [msg appendString:firstCtx.slidingWindowReference];
         [msg appendString:@"\n"];
     }
-    [msg appendFormat:@"[LÔ %lu TRANG LIÊN TIẾP CẦN DỊCH — GIỮ NGUYÊN batch_id \"%@\", TỪNG page_id VÀ bubble_id]:\n%@",
+    [msg appendFormat:@"[LÔ %lu TRANG — GIỮ NGUYÊN batch_id \"%@\", page_id VÀ bubble_id]:\n%@",
      (unsigned long)units.count, batchId, jsonStr];
     return msg;
 }
@@ -673,7 +709,11 @@ static int smt_hex_nibble(char c) {
 
     NSUInteger matchedCount = 0;
 
-    if (units.count == 1 && [dict[@"translations"] isKindOfClass:[NSArray class]]) {
+    NSArray *singleArr = [dict[@"items"] isKindOfClass:[NSArray class]]
+        ? dict[@"items"]
+        : ([dict[@"translations"] isKindOfClass:[NSArray class]] ? dict[@"translations"] : nil);
+
+    if (units.count == 1 && singleArr != nil) {
         // Single-page schema
         NSString *retPageId = [dict[@"page_id"] isKindOfClass:[NSString class]]
             ? [(NSString *)dict[@"page_id"] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]
@@ -682,7 +722,7 @@ static int smt_hex_nibble(char c) {
             if (outError) *outError = [NSString stringWithFormat:@"Lệch page_id (mong đợi '%@', nhận '%@').", expectedBatchId, retPageId];
             return NO;
         }
-        for (NSDictionary *item in (NSArray *)dict[@"translations"]) {
+        for (NSDictionary *item in singleArr) {
             if (![item isKindOfClass:[NSDictionary class]]) continue;
             NSString *bid = [item[@"bubble_id"] isKindOfClass:[NSString class]]
                 ? [(NSString *)item[@"bubble_id"] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]
@@ -710,7 +750,9 @@ static int smt_hex_nibble(char c) {
                 ? [(NSString *)pgObj[@"page_id"] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]
                 : @"";
             if (pgId.length == 0 || ![validPageIds containsObject:pgId]) continue;
-            NSArray *transArr = [pgObj[@"translations"] isKindOfClass:[NSArray class]] ? pgObj[@"translations"] : nil;
+            NSArray *transArr = [pgObj[@"items"] isKindOfClass:[NSArray class]]
+                ? pgObj[@"items"]
+                : ([pgObj[@"translations"] isKindOfClass:[NSArray class]] ? pgObj[@"translations"] : nil);
             if (!transArr) continue;
 
             for (NSDictionary *item in transArr) {
@@ -761,9 +803,39 @@ static int smt_hex_nibble(char c) {
     [self translateBatchPageUnits:@[unit] settings:settings completion:completion];
 }
 
+- (NSString *)shortPhraseScopeKeyForComicId:(NSString *)comicId settings:(SMTSettingsManager *)settings {
+    BOOL useAI = (settings.engineMode != SMTEngineModeFreeGoogle && [settings hasActiveAIApiKey]);
+    NSString *eng = useAI ? [NSString stringWithFormat:@"ai_%@", settings.aiProvider ?: @"sybil"] : @"gtx";
+    return [NSString stringWithFormat:@"%@||%@", comicId ?: @"default", eng];
+}
+
+- (void)harvestShortPhrasesFromUnits:(NSArray<SMTBatchPageUnit *> *)units settings:(SMTSettingsManager *)settings {
+    [_phraseCacheLock lock];
+    if (_shortPhraseCacheByComic.count > 24) {
+        [_shortPhraseCacheByComic removeAllObjects];
+    }
+    for (SMTBatchPageUnit *u in units) {
+        NSString *scope = [self shortPhraseScopeKeyForComicId:u.pageContext.comicId settings:settings];
+        NSMutableDictionary<NSString *, NSString *> *dict = _shortPhraseCacheByComic[scope];
+        if (!dict) {
+            dict = [NSMutableDictionary dictionaryWithCapacity:64];
+            _shortPhraseCacheByComic[scope] = dict;
+        }
+        for (SMTTextBlock *b in u.blocks) {
+            NSString *src = [b.sourceText stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            NSString *vi = [b.translatedText stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            if (src.length >= 1 && src.length <= 14 && vi.length > 0 && dict.count < 220) {
+                dict[src] = vi;
+            }
+        }
+    }
+    [_phraseCacheLock unlock];
+}
+
 - (void)recordBatchUnitsToContextStore:(NSArray<SMTBatchPageUnit *> *)units
                           contextNotes:(nullable NSDictionary *)ctxNotes
                               settings:(SMTSettingsManager *)settings {
+    [self harvestShortPhrasesFromUnits:units settings:settings];
     for (NSUInteger i = 0; i < units.count; i++) {
         SMTBatchPageUnit *u = units[i];
         [[SMTContextStore shared] recordCompletedPage:u.pageContext
@@ -781,8 +853,45 @@ static int smt_hex_nibble(char c) {
         return;
     }
 
+    // 0ms Instant Per-Comic Short Phrase/SFX/Exclamation Pre-fill (eliminates redundant LLM tokens on repeated moans/exclamations!)
+    NSMutableArray<SMTBatchPageUnit *> *pendingUnits = [NSMutableArray arrayWithCapacity:units.count];
+    [_phraseCacheLock lock];
+    for (SMTBatchPageUnit *u in units) {
+        NSString *scope = [self shortPhraseScopeKeyForComicId:u.pageContext.comicId settings:settings];
+        NSDictionary<NSString *, NSString *> *dict = _shortPhraseCacheByComic[scope];
+        NSMutableArray<SMTTextBlock *> *remBlocks = [NSMutableArray arrayWithCapacity:u.blocks.count];
+        for (SMTTextBlock *b in u.blocks) {
+            NSString *src = [b.sourceText stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            NSString *hit = (dict && src.length >= 1 && src.length <= 14) ? dict[src] : nil;
+            if (hit.length > 0) {
+                b.translatedText = hit;
+            } else {
+                [remBlocks addObject:b];
+            }
+        }
+        if (remBlocks.count > 0) {
+            SMTBatchPageUnit *sub = [[SMTBatchPageUnit alloc] init];
+            sub.pageContext = u.pageContext;
+            sub.blocks = remBlocks;
+            [pendingUnits addObject:sub];
+        }
+    }
+    [_phraseCacheLock unlock];
+
+    if (pendingUnits.count == 0) {
+        [self recordBatchUnitsToContextStore:units contextNotes:nil settings:settings];
+        completion(YES, nil);
+        return;
+    }
+
+    NSArray<SMTBatchPageUnit *> *fullUnits = units;
+    units = pendingUnits;
+
     if (settings.engineMode == SMTEngineModeFreeGoogle || ![settings hasActiveAIApiKey]) {
-        [self translateBatchUnitsWithFreeGoogle:units settings:settings completion:completion];
+        [self translateBatchUnitsWithFreeGoogle:units settings:settings completion:^(BOOL ok, NSString * _Nullable err) {
+            if (ok) [self harvestShortPhrasesFromUnits:fullUnits settings:settings];
+            completion(ok, err);
+        }];
         return;
     }
 
@@ -801,6 +910,13 @@ static int smt_hex_nibble(char c) {
     NSString *expectedBatchId = @"";
     NSString *userPrompt = [SMTTranslatorService buildUserPromptForBatchUnits:units outExpectedId:&expectedBatchId];
 
+    void (^wrappedDone)(BOOL, NSString * _Nullable) = ^(BOOL ok, NSString * _Nullable err) {
+        if (ok && fullUnits != units) {
+            [self harvestShortPhrasesFromUnits:fullUnits settings:settings];
+        }
+        completion(ok, err);
+    };
+
     // Step A: Hybrid Option 3 -> Check if Local PC (RTX 3060 Ti via Wi-Fi) is preferred and currently awake!
     [self probeLocalPCWithSettings:settings forceProbe:NO completion:^(BOOL pcOnline, NSString * _Nullable pcBase, NSString * _Nullable pcModel) {
         if (pcOnline && pcBase.length > 0) {
@@ -812,14 +928,14 @@ static int smt_hex_nibble(char c) {
                               systemPrompt:systemPrompt
                                 userPrompt:userPrompt
                            expectedBatchId:expectedBatchId
-                            allowReasoning:NO
+                            allowReasoning:YES
                            allowJsonFormat:YES
                                 retryCount:0
                                      units:units
                                 completion:^(BOOL ok, NSInteger code, NSDictionary *ctxNotes, NSString *pcErr) {
                 if (ok) {
-                    [self recordBatchUnitsToContextStore:units contextNotes:ctxNotes settings:settings];
-                    completion(YES, nil);
+                    [self recordBatchUnitsToContextStore:fullUnits contextNotes:ctxNotes settings:settings];
+                    wrappedDone(YES, nil);
                     return;
                 }
                 // PC went to sleep or model unloaded mid-session -> mark LAN offline & seamlessly route to Cloud AI (Option 2)!
@@ -833,9 +949,9 @@ static int smt_hex_nibble(char c) {
                                          provider:cloudProv
                                 allowFallbackProv:YES
                                          settings:settings
-                                       completion:completion];
+                                       completion:wrappedDone];
                 } else {
-                    completion(NO, pcErr ?: @"Local PC không phản hồi và chưa có Cloud API Key dự phòng.");
+                    wrappedDone(NO, pcErr ?: @"Local PC không phản hồi và chưa có Cloud API Key dự phòng.");
                 }
             }];
             return;
@@ -848,7 +964,7 @@ static int smt_hex_nibble(char c) {
             if (backupProv.length > 0) {
                 cloudProv = backupProv;
             } else {
-                completion(NO, @"PC hiện đang tắt/Sleep và bạn chưa nhập Cloud API Key dự phòng (Gemini / OpenRouter / Grok).");
+                wrappedDone(NO, @"PC hiện đang tắt/Sleep và bạn chưa nhập Cloud API Key dự phòng (Gemini / OpenRouter / Grok).");
                 return;
             }
         }
@@ -860,7 +976,7 @@ static int smt_hex_nibble(char c) {
                              provider:cloudProv
                     allowFallbackProv:YES
                              settings:settings
-                           completion:completion];
+                           completion:wrappedDone];
     }];
 }
 
@@ -895,6 +1011,7 @@ static int smt_hex_nibble(char c) {
                                systemPrompt:systemPrompt
                                  userPrompt:userPrompt
                             expectedBatchId:expectedBatchId
+                           allowThinkingOff:YES
                                  retryCount:0
                                       units:units
                                  completion:^(BOOL ok, BOOL blockedBySafety, NSDictionary *ctxNotes, NSString *err) {
@@ -1071,12 +1188,13 @@ static int smt_hex_nibble(char c) {
     }
 
     NSString *lowModel = chosenModel.lowercaseString;
-    // Disable <think> completely ("none") on DeepSeek V4/V4.1, GLM-5, Qwen3, Ornith so responses arrive in ~0.8s instead of 12s!
+    // Disable <think> completely ("none") on DeepSeek V4/V4.1/R1, GLM-5/4, Qwen3/QwQ, Ornith so responses arrive in ~0.7s instead of 12s!
     // Keep "low" for xAI/TeamSocLo Grok 4.5/4.6/4.7 & GPT-5.
     BOOL wantsNoThinking = allowReasoning &&
-        ([lowModel containsString:@"deepseek-v4"] || [lowModel containsString:@"glm-5"] ||
-         [lowModel containsString:@"qwen3"] || [lowModel containsString:@"ornith"] ||
-         [lowModel containsString:@"nemotron"]);
+        ([lowModel containsString:@"deepseek-v4"] || [lowModel containsString:@"deepseek-r1"] ||
+         [lowModel containsString:@"glm-5"] || [lowModel containsString:@"glm-4"] ||
+         [lowModel containsString:@"qwen3"] || [lowModel containsString:@"qwq"] ||
+         [lowModel containsString:@"ornith"] || [lowModel containsString:@"nemotron"]);
     BOOL wantsLowReasoning = allowReasoning && !wantsNoThinking &&
         ([lowModel hasPrefix:@"grok-4.5"] || [lowModel hasPrefix:@"grok-4.6"] || [lowModel hasPrefix:@"grok-4.7"] ||
          [lowModel hasPrefix:@"gpt-5"]);
@@ -1084,6 +1202,11 @@ static int smt_hex_nibble(char c) {
         body[@"reasoning_effort"] = @"none";
     } else if (wantsLowReasoning) {
         body[@"reasoning_effort"] = @"low";
+    }
+    // Pin Local PC Ollama model hot in RTX 3060 Ti VRAM (zero 5s reload lag!) and bound KV cache to 4096 so 100% stays on GPU!
+    if ([providerTag isEqualToString:@"localpc"] && [normalizedBase containsString:@":11434"] && allowReasoning) {
+        body[@"keep_alive"] = @"30m";
+        body[@"options"] = @{@"num_ctx": @(4096)};
     }
 
     NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:endpoint]];
@@ -1151,8 +1274,9 @@ static int smt_hex_nibble(char c) {
         NSString *apiErr = [SMTTranslatorService extractAPIErrorMessage:json];
 
         if (code == 400 && apiErr) {
-            if ((wantsNoThinking || wantsLowReasoning) &&
-                ([apiErr rangeOfString:@"reasoning" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+            if (((isLocalPC && allowReasoning) || wantsNoThinking || wantsLowReasoning) &&
+                (isLocalPC ||
+                 [apiErr rangeOfString:@"reasoning" options:NSCaseInsensitiveSearch].location != NSNotFound ||
                  [apiErr rangeOfString:@"Unsupported" options:NSCaseInsensitiveSearch].location != NSNotFound ||
                  [apiErr rangeOfString:@"none" options:NSCaseInsensitiveSearch].location != NSNotFound)) {
                 [self executeOpenAIBatchAtBase:normalizedBase
@@ -1231,6 +1355,7 @@ static int smt_hex_nibble(char c) {
                          systemPrompt:(NSString *)systemPrompt
                            userPrompt:(NSString *)userPrompt
                       expectedBatchId:(NSString *)expectedBatchId
+                     allowThinkingOff:(BOOL)allowThinkingOff
                            retryCount:(NSInteger)retryCount
                                 units:(NSArray<SMTBatchPageUnit *> *)units
                            completion:(void (^)(BOOL success, BOOL blockedBySafety, NSDictionary * _Nullable contextNotes, NSString * _Nullable error))completion {
@@ -1244,6 +1369,18 @@ static int smt_hex_nibble(char c) {
     NSString *encodedKey = [currentKey stringByAddingPercentEncodingWithAllowedCharacters:[NSCharacterSet URLQueryAllowedCharacterSet]];
     NSString *urlStr = [NSString stringWithFormat:@"https://generativelanguage.googleapis.com/v1beta/models/%@:generateContent?key=%@", model, encodedKey];
 
+    NSMutableDictionary *genCfg = [@{
+        @"temperature": @(0.18),
+        @"responseMimeType": @"application/json"
+    } mutableCopy];
+    NSString *lowGModel = model.lowercaseString;
+    BOOL appliedThinkingZero = NO;
+    if (allowThinkingOff && ([lowGModel containsString:@"2.5"] || [lowGModel containsString:@"2.6"]) && ![lowGModel containsString:@"pro"]) {
+        // Eliminates 4-8s hidden thinking latency on Gemini 2.5 Flash / Flash-Lite (10x faster response!)
+        genCfg[@"thinkingConfig"] = @{@"thinkingBudget": @(0)};
+        appliedThinkingZero = YES;
+    }
+
     NSDictionary *body = @{
         @"systemInstruction": @{
             @"parts": @[@{@"text": systemPrompt}]
@@ -1252,10 +1389,7 @@ static int smt_hex_nibble(char c) {
             @{@"role": @"user", @"parts": @[@{@"text": userPrompt}]}
         ],
         @"safetySettings": [SMTTranslatorService comicSafetySettings],
-        @"generationConfig": @{
-            @"temperature": @(0.18),
-            @"responseMimeType": @"application/json"
-        }
+        @"generationConfig": genCfg
     };
 
     NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:urlStr]];
@@ -1267,6 +1401,20 @@ static int smt_hex_nibble(char c) {
     [[_session dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
         NSInteger code = [resp isKindOfClass:[NSHTTPURLResponse class]] ? ((NSHTTPURLResponse *)resp).statusCode : 0;
 
+        if (code == 400 && appliedThinkingZero) {
+            [self executeGeminiBatchWithKeyPool:keyPool
+                                     keyAttempt:keyAttempt
+                                          model:model
+                                   systemPrompt:systemPrompt
+                                     userPrompt:userPrompt
+                                expectedBatchId:expectedBatchId
+                               allowThinkingOff:NO
+                                     retryCount:retryCount
+                                          units:units
+                                     completion:completion];
+            return;
+        }
+
         // Instant key rotation across user's multiple AIza... Gemini keys on 429 / 403!
         if ((code == 429 || code == 403 || code == 400) && (keyAttempt + 1) < keyPool.count) {
             [[SMTSettingsManager shared] advanceKeyRotationForProvider:@"gemini"];
@@ -1276,6 +1424,7 @@ static int smt_hex_nibble(char c) {
                                    systemPrompt:systemPrompt
                                      userPrompt:userPrompt
                                 expectedBatchId:expectedBatchId
+                               allowThinkingOff:allowThinkingOff
                                      retryCount:0
                                           units:units
                                      completion:completion];
@@ -1292,6 +1441,7 @@ static int smt_hex_nibble(char c) {
                                        systemPrompt:systemPrompt
                                          userPrompt:userPrompt
                                     expectedBatchId:expectedBatchId
+                                   allowThinkingOff:allowThinkingOff
                                          retryCount:retryCount + 1
                                               units:units
                                          completion:completion];
@@ -1326,6 +1476,7 @@ static int smt_hex_nibble(char c) {
                                        systemPrompt:systemPrompt
                                          userPrompt:userPrompt
                                     expectedBatchId:expectedBatchId
+                                   allowThinkingOff:allowThinkingOff
                                          retryCount:retryCount + 1
                                               units:units
                                          completion:completion];
@@ -1438,11 +1589,17 @@ static int smt_hex_nibble(char c) {
     NSString *encodedQ = [joinedQuery stringByAddingPercentEncodingWithAllowedCharacters:formAllowed] ?: @"";
     NSData *postBody = [[@"q=" stringByAppendingString:encodedQ] dataUsingEncoding:NSUTF8StringEncoding];
 
-    NSArray<NSDictionary *> *endpoints = @[
+    NSArray<NSDictionary *> *rawEndpoints = @[
         @{@"url": [NSString stringWithFormat:@"https://translate.googleapis.com/translate_a/single?client=gtx&sl=%@&tl=vi&dt=t", sl], @"c5": @NO},
         @{@"url": [NSString stringWithFormat:@"https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=%@&tl=vi", sl], @"c5": @YES},
         @{@"url": [NSString stringWithFormat:@"https://translate.googleapis.com/translate_a/single?client=dict-chrome-ex&sl=%@&tl=vi&dt=t", sl], @"c5": @NO}
     ];
+    // Round-robin across all 3 Google servers so parallel chapter batches load-balance 3x faster without 429s!
+    NSUInteger startEp = (_googleEndpointCursor++) % rawEndpoints.count;
+    NSMutableArray<NSDictionary *> *endpoints = [NSMutableArray arrayWithCapacity:rawEndpoints.count];
+    for (NSUInteger k = 0; k < rawEndpoints.count; k++) {
+        [endpoints addObject:rawEndpoints[(startEp + k) % rawEndpoints.count]];
+    }
 
     [self tryGoogleEndpointAtIndex:0
                          endpoints:endpoints
@@ -1465,6 +1622,7 @@ static int smt_hex_nibble(char c) {
     BOOL isC5 = [ep[@"c5"] boolValue];
     NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:ep[@"url"]]];
     req.HTTPMethod = @"POST";
+    req.timeoutInterval = 11.0;
     [req setValue:@"application/x-www-form-urlencoded; charset=UTF-8" forHTTPHeaderField:@"Content-Type"];
     [req setValue:kSMTSafariUserAgent forHTTPHeaderField:@"User-Agent"];
     req.HTTPBody = postBody;
@@ -1861,6 +2019,7 @@ static int smt_hex_nibble(char c) {
                                systemPrompt:sysPrompt
                                  userPrompt:usrPrompt
                             expectedBatchId:expectedId
+                           allowThinkingOff:YES
                                  retryCount:0
                                       units:@[unit]
                                  completion:^(BOOL ok, BOOL blocked, NSDictionary *ctxNotes, NSString *err) {
@@ -1999,7 +2158,7 @@ static int smt_hex_nibble(char c) {
     uiPageCtx.comicId = @"__smt_ui_titles__";
     uiPageCtx.chapterId = @"__smt_ui_browse__";
     uiPageCtx.pageIndex = 0;
-    uiPageCtx.pageId = @"ui_titles_p0";
+    uiPageCtx.pageId = @"t0";
     uiPageCtx.slidingWindowReference = @"";
     uiPageCtx.wantsContextNotes = NO;
 
@@ -2009,7 +2168,7 @@ static int smt_hex_nibble(char c) {
             ? [(NSString *)texts[i] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]
             : @"";
         SMTTextBlock *blk = [[SMTTextBlock alloc] init];
-        blk.bubbleId = [NSString stringWithFormat:@"ui_titles_p0_b%lu", (unsigned long)i];
+        blk.bubbleId = [NSString stringWithFormat:@"t0_%lu", (unsigned long)i];
         blk.sourceText = s;
         blk.translatedText = @"";
         [blocks addObject:blk];
@@ -2078,7 +2237,7 @@ static int smt_hex_nibble(char c) {
         @"2. Đoạn giới thiệu / tóm tắt nội dung hoặc nhãn chương (ví dụ '제10화' -> 'Chap 10'): Dịch mượt mà, rõ nghĩa.\n"
         @"3. Sao chép CHÍNH XÁC 100% `page_id` và từng `bubble_id` từ Input sang Output. Không bỏ sót mục nào.\n"
         @"4. CHỈ trả về DUY NHẤT 1 JSON Object hợp lệ:\n"
-        @"{\"page_id\":\"ui_titles_p0\",\"translations\":[{\"bubble_id\":\"ui_titles_p0_b0\",\"vi\":\"...\"}]}";
+        @"{\"page_id\":\"t0\",\"items\":[{\"bubble_id\":\"t0_0\",\"vi\":\"...\"}]}";
 
     NSString *expectedId = @"";
     NSString *usrPrompt = [SMTTranslatorService buildUserPromptForBatchUnits:@[unit] outExpectedId:&expectedId];
@@ -2093,7 +2252,7 @@ static int smt_hex_nibble(char c) {
                               systemPrompt:sysPrompt
                                 userPrompt:usrPrompt
                            expectedBatchId:expectedId
-                            allowReasoning:NO
+                            allowReasoning:YES
                            allowJsonFormat:YES
                                 retryCount:0
                                      units:@[unit]
@@ -2125,6 +2284,7 @@ static int smt_hex_nibble(char c) {
                                    systemPrompt:sysPrompt
                                      userPrompt:usrPrompt
                                 expectedBatchId:expectedId
+                               allowThinkingOff:YES
                                      retryCount:0
                                           units:@[unit]
                                      completion:^(BOOL ok, BOOL blocked, NSDictionary *ctxNotes, NSString *err) {

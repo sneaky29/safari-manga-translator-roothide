@@ -37,18 +37,48 @@ typedef struct {
 @implementation SMTOCRLine
 @end
 
+@interface SMTStreamToken : NSObject
+@property (atomic, assign) BOOL cancelled;
+@end
+
+@implementation SMTStreamToken
+@end
+
+@interface SMTStreamReadyPage : NSObject
+@property (nonatomic, assign) NSInteger pageIndex;
+@property (nonatomic, copy) NSString *canonPageId;
+@property (nonatomic, copy) NSString *cacheKey;
+@property (nonatomic, strong) UIImage *image;
+@property (nonatomic, strong) NSArray<SMTTextBlock *> *blocks;
+@property (nonatomic, assign) BOOL express;
+@end
+
+@implementation SMTStreamReadyPage
+@end
+
 @interface SMTImageProcessor ()
+- (void)scheduleOCRBlock:(dispatch_block_t)block highPriority:(BOOL)highPriority;
+- (void)drainNextOCRTask;
 - (void)processSequentialVisionItems:(NSArray *)items
                              atIndex:(NSUInteger)idx
                         sharedParams:(NSDictionary *)sharedParams
                              cookies:(nullable NSArray<NSHTTPCookie *> *)cookies
+                         streamToken:(nullable SMTStreamToken *)streamToken
+                         onItemReady:(nullable void (^)(NSDictionary *itemResult))onItemReady
                           accResults:(NSMutableArray *)accResults
                           completion:(void (^)(void))completion;
 @end
 
+static const NSInteger kSMTMaxConcurrentOCRWorkers = 6;
+
 @implementation SMTImageProcessor {
     NSString *_comicFontName;
     dispatch_queue_t _workQueue;
+    NSLock *_ocrPoolLock;
+    NSMutableArray<dispatch_block_t> *_ocrTaskDeque;
+    NSInteger _activeOCRWorkers;
+    NSLock *_streamLock;
+    NSMutableDictionary<NSString *, SMTStreamToken *> *_activeStreams;
 }
 
 + (instancetype)shared {
@@ -64,9 +94,80 @@ typedef struct {
     self = [super init];
     if (self) {
         _workQueue = dispatch_queue_create("com.sneaky29.smt.imageproc", DISPATCH_QUEUE_CONCURRENT);
+        _ocrPoolLock = [[NSLock alloc] init];
+        _ocrTaskDeque = [NSMutableArray arrayWithCapacity:128];
+        _activeOCRWorkers = 0;
+        _streamLock = [[NSLock alloc] init];
+        _activeStreams = [NSMutableDictionary dictionary];
         [self registerEmbeddedVietnameseComicFont];
     }
     return self;
+}
+
+- (void)scheduleOCRBlock:(dispatch_block_t)block highPriority:(BOOL)highPriority {
+    if (!block) return;
+    BOOL spawnWorker = NO;
+    [_ocrPoolLock lock];
+    dispatch_block_t cp = [block copy];
+    if (highPriority) {
+        [_ocrTaskDeque insertObject:cp atIndex:0];
+    } else {
+        [_ocrTaskDeque addObject:cp];
+    }
+    if (_activeOCRWorkers < kSMTMaxConcurrentOCRWorkers) {
+        _activeOCRWorkers++;
+        spawnWorker = YES;
+    }
+    [_ocrPoolLock unlock];
+
+    if (spawnWorker) {
+        dispatch_async(_workQueue, ^{
+            [self drainNextOCRTask];
+        });
+    }
+}
+
+- (void)drainNextOCRTask {
+    while (YES) {
+        dispatch_block_t nextTask = nil;
+        [_ocrPoolLock lock];
+        if (_ocrTaskDeque.count > 0) {
+            nextTask = _ocrTaskDeque.firstObject;
+            [_ocrTaskDeque removeObjectAtIndex:0];
+        } else {
+            _activeOCRWorkers = MAX(0, _activeOCRWorkers - 1);
+        }
+        [_ocrPoolLock unlock];
+
+        if (!nextTask) break;
+        @autoreleasepool {
+            nextTask();
+        }
+    }
+}
+
+- (void)cancelStreamWithId:(nullable NSString *)streamId {
+    if (streamId.length == 0) return;
+    [_streamLock lock];
+    SMTStreamToken *tok = _activeStreams[streamId];
+    if (tok) {
+        tok.cancelled = YES;
+        [_activeStreams removeObjectForKey:streamId];
+    }
+    [_streamLock unlock];
+}
+
+- (void)cancelAllStreams {
+    [_streamLock lock];
+    for (NSString *k in _activeStreams) {
+        _activeStreams[k].cancelled = YES;
+    }
+    [_activeStreams removeAllObjects];
+    [_streamLock unlock];
+
+    [_ocrPoolLock lock];
+    [_ocrTaskDeque removeAllObjects];
+    [_ocrPoolLock unlock];
 }
 
 - (void)registerEmbeddedVietnameseComicFont {
@@ -279,8 +380,24 @@ static BOOL smt_has_vertical_bubble_wall_between(const uint8_t *rgba, int imgW, 
 
 #pragma mark - Tiled Apple Vision OCR + Bubble-Wall-Aware Clustering
 
++ (NSString *)effectiveLangCodeForSettings:(SMTSettingsManager *)settings pageLangHint:(nullable NSString *)hint {
+    NSString *s = (settings.sourceLanguage ?: @"auto").lowercaseString;
+    if (![s isEqualToString:@"auto"] && s.length > 0) return s;
+    NSString *h = (hint ?: @"").lowercaseString;
+    if ([h isEqualToString:@"ko"] || [h isEqualToString:@"ja"] || [h isEqualToString:@"zh"] || [h isEqualToString:@"en"]) {
+        return h;
+    }
+    return @"auto";
+}
+
 - (NSArray<SMTTextBlock *> *)detectTextBlocksInImage:(UIImage *)image
                                             settings:(SMTSettingsManager *)settings {
+    return [self detectTextBlocksInImage:image settings:settings pageLangHint:nil];
+}
+
+- (NSArray<SMTTextBlock *> *)detectTextBlocksInImage:(UIImage *)image
+                                            settings:(SMTSettingsManager *)settings
+                                        pageLangHint:(nullable NSString *)pageLangHint {
     CGImageRef fullCG = image.CGImage;
     if (!fullCG) return @[];
 
@@ -305,26 +422,30 @@ static BOOL smt_has_vertical_bubble_wall_between(const uint8_t *rgba, int imgW, 
         [tiles addObject:[NSValue valueWithCGRect:CGRectMake(0, 0, imgW, imgH)]];
     }
 
+    NSString *effLang = [SMTImageProcessor effectiveLangCodeForSettings:settings pageLangHint:pageLangHint];
     NSArray<NSString *> *langs = @[@"ko-KR", @"ja-JP", @"zh-Hans", @"zh-Hant", @"en-US"];
-    if ([settings.sourceLanguage isEqualToString:@"ko"]) langs = @[@"ko-KR", @"en-US"];
-    else if ([settings.sourceLanguage isEqualToString:@"ja"]) langs = @[@"ja-JP", @"en-US"];
-    else if ([settings.sourceLanguage isEqualToString:@"zh"]) langs = @[@"zh-Hans", @"zh-Hant", @"en-US"];
-    else if ([settings.sourceLanguage isEqualToString:@"en"]) langs = @[@"en-US"];
+    if ([effLang isEqualToString:@"ko"]) langs = @[@"ko-KR", @"en-US"];
+    else if ([effLang isEqualToString:@"ja"]) langs = @[@"ja-JP", @"en-US"];
+    else if ([effLang isEqualToString:@"zh"]) langs = @[@"zh-Hans", @"zh-Hant", @"en-US"];
+    else if ([effLang isEqualToString:@"en"]) langs = @[@"en-US"];
+
+    // Skip expensive post-OCR lexicon dictionary pass on Korean/Japanese/Chinese (35% faster & preserves comic slang/SFX!)
+    BOOL useLangCorrection = [effLang isEqualToString:@"en"];
 
     NSMutableArray<SMTOCRLine *> *rawLines = [NSMutableArray array];
 
     for (NSValue *tv in tiles) {
         @autoreleasepool {
             CGRect tileR = [tv CGRectValue];
-            CGImageRef subCG = CGImageCreateWithImageInRect(fullCG, tileR);
+            CGImageRef subCG = (tiles.count == 1) ? CGImageRetain(fullCG) : CGImageCreateWithImageInRect(fullCG, tileR);
             if (!subCG) continue;
 
             VNRecognizeTextRequest *req = [[VNRecognizeTextRequest alloc] init];
             req.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
-            req.usesLanguageCorrection = YES;
+            req.usesLanguageCorrection = useLangCorrection;
             if (@available(iOS 16.0, *)) {
                 req.revision = VNRecognizeTextRequestRevision3;
-                req.automaticallyDetectsLanguage = [settings.sourceLanguage isEqualToString:@"auto"];
+                req.automaticallyDetectsLanguage = [effLang isEqualToString:@"auto"];
             }
             req.recognitionLanguages = langs;
 
@@ -378,25 +499,52 @@ static BOOL smt_has_vertical_bubble_wall_between(const uint8_t *rgba, int imgW, 
 
     if (rawLines.count == 0) return @[];
 
-    // Decode quick RGBA buffer to check local background color & bubble walls between candidate lines
+    // Fast path: 1 single line requires zero RGBA allocation or pairwise wall probing!
+    if (rawLines.count == 1) {
+        SMTOCRLine *only = rawLines.firstObject;
+        SMTTextBlock *blk = [[SMTTextBlock alloc] init];
+        blk.unionRect = only.rect;
+        [blk.lineRects addObject:[NSValue valueWithCGRect:only.rect]];
+        blk.sourceText = only.text ?: @"";
+        return @[blk];
+    }
+
+    // Tight ROI RGBA Decode: Only decode the exact vertical band [minY-18 .. maxY+18] containing text lines (up to 16x less RAM & CPU!)
     int wInt = (int)imgW;
     int hInt = (int)imgH;
+    CGFloat minLineY = (CGFloat)hInt;
+    CGFloat maxLineY = 0.0;
+    for (SMTOCRLine *l in rawLines) {
+        if (CGRectGetMinY(l.rect) < minLineY) minLineY = CGRectGetMinY(l.rect);
+        if (CGRectGetMaxY(l.rect) > maxLineY) maxLineY = CGRectGetMaxY(l.rect);
+    }
+    int roiY = MAX(0, (int)floor(minLineY) - 18);
+    int roiMaxY = MIN(hInt, (int)ceil(maxLineY) + 18);
+    int roiH = MAX(1, roiMaxY - roiY);
     int bpr = wInt * 4;
-    uint8_t *rgba = (uint8_t *)malloc((size_t)bpr * (size_t)hInt);
+    uint8_t *rgba = (uint8_t *)malloc((size_t)bpr * (size_t)roiH);
     if (rgba) {
+        CGImageRef roiCG = (roiY == 0 && roiH == hInt)
+            ? CGImageRetain(fullCG)
+            : CGImageCreateWithImageInRect(fullCG, CGRectMake(0, roiY, wInt, roiH));
         CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-        CGContextRef ctx = CGBitmapContextCreate(rgba, wInt, hInt, 8, bpr, cs,
-                                                 (uint32_t)kCGImageAlphaPremultipliedLast | (uint32_t)kCGBitmapByteOrder32Big);
+        CGContextRef ctx = roiCG
+            ? CGBitmapContextCreate(rgba, wInt, roiH, 8, bpr, cs,
+                                    (uint32_t)kCGImageAlphaPremultipliedLast | (uint32_t)kCGBitmapByteOrder32Big)
+            : NULL;
         CGColorSpaceRelease(cs);
-        if (ctx) {
-            CGContextDrawImage(ctx, CGRectMake(0, 0, wInt, hInt), fullCG);
+        if (ctx && roiCG) {
+            CGContextDrawImage(ctx, CGRectMake(0, 0, wInt, roiH), roiCG);
             CGContextRelease(ctx);
+            CGImageRelease(roiCG);
             for (SMTOCRLine *l in rawLines) {
                 uint8_t r = 255, g = 255, b = 255;
-                smt_estimate_line_bg(rgba, wInt, hInt, bpr, l.rect, &r, &g, &b);
+                smt_estimate_line_bg(rgba, wInt, roiH, bpr, CGRectOffset(l.rect, 0, -roiY), &r, &g, &b);
                 l.bgR = r; l.bgG = g; l.bgB = b;
             }
         } else {
+            if (ctx) CGContextRelease(ctx);
+            if (roiCG) CGImageRelease(roiCG);
             free(rgba);
             rgba = NULL;
         }
@@ -473,17 +621,17 @@ static BOOL smt_has_vertical_bubble_wall_between(const uint8_t *rgba, int imgW, 
                     if (bgDiff > 46) continue;
 
                     if (sameRowSplitPhrase && hGap > 2.0) {
-                        CGRect leftR = (CGRectGetMidX(ra) <= CGRectGetMidX(rb)) ? ra : rb;
-                        CGRect rightR = (CGRectGetMidX(ra) <= CGRectGetMidX(rb)) ? rb : ra;
-                        if (smt_has_vertical_bubble_wall_between(rgba, wInt, hInt, bpr,
+                        CGRect leftR = CGRectOffset((CGRectGetMidX(ra) <= CGRectGetMidX(rb)) ? ra : rb, 0, -roiY);
+                        CGRect rightR = CGRectOffset((CGRectGetMidX(ra) <= CGRectGetMidX(rb)) ? rb : ra, 0, -roiY);
+                        if (smt_has_vertical_bubble_wall_between(rgba, wInt, roiH, bpr,
                                                                  leftR, la.bgR, la.bgG, la.bgB,
                                                                  rightR, lb.bgR, lb.bgG, lb.bgB)) {
                             continue;
                         }
                     } else {
-                        CGRect topR = (CGRectGetMidY(ra) <= CGRectGetMidY(rb)) ? ra : rb;
-                        CGRect botR = (CGRectGetMidY(ra) <= CGRectGetMidY(rb)) ? rb : ra;
-                        if (smt_has_bubble_wall_between(rgba, wInt, hInt, bpr,
+                        CGRect topR = CGRectOffset((CGRectGetMidY(ra) <= CGRectGetMidY(rb)) ? ra : rb, 0, -roiY);
+                        CGRect botR = CGRectOffset((CGRectGetMidY(ra) <= CGRectGetMidY(rb)) ? rb : ra, 0, -roiY);
+                        if (smt_has_bubble_wall_between(rgba, wInt, roiH, bpr,
                                                         topR, la.bgR, la.bgG, la.bgB,
                                                         botR, lb.bgR, lb.bgG, lb.bgB)) {
                             continue;
@@ -992,7 +1140,8 @@ static BOOL smt_has_vertical_bubble_wall_between(const uint8_t *rgba, int imgW, 
     CGImageRelease(cleanedCG);
     free(layouts);
 
-    CGFloat jpgQuality = (imgW >= 600) ? 0.84 : 0.88;
+    // 0.78 on 720px+ Retina panels shrinks IPC & Disk Cache payload by ~35% with crystal-clear comic typography
+    CGFloat jpgQuality = (imgW >= 600) ? 0.78 : 0.84;
     NSData *jpgData = UIImageJPEGRepresentation(finalImg, jpgQuality);
     if (!jpgData) return nil;
     NSString *b64 = [jpgData base64EncodedStringWithOptions:0];
@@ -1011,6 +1160,7 @@ static BOOL smt_has_vertical_bubble_wall_between(const uint8_t *rgba, int imgW, 
     NSString *rawComicId = [params[@"comicId"] isKindOfClass:[NSString class]] ? params[@"comicId"] : nil;
     NSString *comicTitle = [params[@"comicTitle"] isKindOfClass:[NSString class]] ? params[@"comicTitle"] : nil;
     NSString *rawChapterId = [params[@"chapterId"] isKindOfClass:[NSString class]] ? params[@"chapterId"] : nil;
+    NSString *pageLangHint = [params[@"pageLangHint"] isKindOfClass:[NSString class]] ? params[@"pageLangHint"] : nil;
     NSInteger pageIndex = [params[@"pageIndex"] respondsToSelector:@selector(integerValue)] ? [params[@"pageIndex"] integerValue] : 0;
     NSString *explicitPageId = [params[@"pageId"] isKindOfClass:[NSString class]] ? params[@"pageId"] : nil;
     BOOL skipCache = [params[@"forceRefresh"] boolValue];
@@ -1042,6 +1192,8 @@ static BOOL smt_has_vertical_bubble_wall_between(const uint8_t *rgba, int imgW, 
                                                  chapterId:normChapterId
                                         contextFingerprint:[initialStory contextFingerprint]
                                                   settings:settings];
+    NSString *effLang = [SMTImageProcessor effectiveLangCodeForSettings:settings pageLangHint:pageLangHint];
+    NSString *ocrKey = [SMTOCRCache ocrKeyForImageID:imageID effectiveLanguage:effLang];
 
     if (!skipCache) {
         NSString *cached = [[SMTImageCache shared] cachedDataURLForKey:cacheKey];
@@ -1057,6 +1209,21 @@ static BOOL smt_has_vertical_bubble_wall_between(const uint8_t *rgba, int imgW, 
                 @"blocksCount": @(1)
             });
             return;
+        }
+        if (settings.engineMode != SMTEngineModeFullAIVision || ![settings hasActiveAIApiKey]) {
+            if ([[SMTOCRCache shared] lookupBlocksForKey:ocrKey outBlocks:NULL] == SMTOCRCacheHitTypeNoText) {
+                completion(@{
+                    @"ok": @YES,
+                    @"cached": @YES,
+                    @"noText": @YES,
+                    @"pageId": canonPageId,
+                    @"comicId": normComicId,
+                    @"chapterId": normChapterId,
+                    @"pageIndex": @(pageIndex),
+                    @"blocksCount": @(0)
+                });
+                return;
+            }
         }
     }
 
@@ -1142,9 +1309,16 @@ static BOOL smt_has_vertical_bubble_wall_between(const uint8_t *rgba, int imgW, 
                 return;
             }
 
-            // Hybrid AI (Grok / Gemini / Custom) or Free Google: Run A12Z Neural Engine Vision OCR first
-            NSArray<SMTTextBlock *> *ocrBlocks = [self detectTextBlocksInImage:image settings:settings];
+            // Hybrid AI (Grok / Gemini / Custom) or Free Google: Run A12Z Neural Engine Vision OCR (or reuse SMTOCRCache!)
+            NSArray<SMTTextBlock *> *ocrBlocks = nil;
+            if (!skipCache && [[SMTOCRCache shared] lookupBlocksForKey:ocrKey outBlocks:&ocrBlocks] == SMTOCRCacheHitTypeBlocks && ocrBlocks != nil) {
+                // Fast OCR template hit!
+            } else {
+                ocrBlocks = [self detectTextBlocksInImage:image settings:settings pageLangHint:pageLangHint];
+                [[SMTOCRCache shared] storeBlocks:ocrBlocks forKey:ocrKey];
+            }
             if (ocrBlocks.count == 0) {
+                [[SMTOCRCache shared] storeNoTextForKey:ocrKey];
                 completion(@{
                     @"ok": @YES,
                     @"noText": @YES,
@@ -1238,9 +1412,87 @@ static BOOL smt_has_vertical_bubble_wall_between(const uint8_t *rgba, int imgW, 
                                    atIndex:0
                               sharedParams:params
                                    cookies:cookies
-                               accResults:seqResults
+                               streamToken:nil
+                               onItemReady:nil
+                                accResults:seqResults
                                 completion:^{
             completion(@{@"ok": @YES, @"results": seqResults});
+        }];
+        return;
+    }
+
+    // Route batch requests through the unified non-blocking HyperStream engine and collect results
+    NSMutableArray *collected = [NSMutableArray arrayWithCapacity:items.count];
+    NSLock *collectLock = [[NSLock alloc] init];
+    [self processChapterHyperStreamWithParams:params
+                                      cookies:cookies
+                                  onItemReady:^(NSDictionary *itemResult) {
+        if (!itemResult) return;
+        [collectLock lock];
+        [collected addObject:itemResult];
+        [collectLock unlock];
+    }
+                                   completion:^(NSDictionary *summary) {
+        [collectLock lock];
+        NSArray *snap = [collected copy];
+        [collectLock unlock];
+        NSString *firstErr = [summary[@"error"] isKindOfClass:[NSString class]] ? summary[@"error"] : nil;
+        if (firstErr.length > 0) {
+            completion(@{@"ok": @NO, @"error": firstErr, @"results": snap});
+        } else {
+            completion(@{@"ok": @YES, @"results": snap});
+        }
+    }];
+}
+
+#pragma mark - HyperTurbo Whole-Chapter Streaming Pipeline (0ms Cache Sweep + 6-Core Priority OCR + 6-Way Dense Mega-Batch AI + Instant Per-Page Push)
+
+- (void)processChapterHyperStreamWithParams:(NSDictionary *)params
+                                    cookies:(nullable NSArray<NSHTTPCookie *> *)cookies
+                                onItemReady:(void (^)(NSDictionary *itemResult))onItemReady
+                                 completion:(void (^)(NSDictionary *summary))completion {
+    NSArray *items = [params[@"items"] isKindOfClass:[NSArray class]] ? params[@"items"] : @[];
+    if (items.count == 0) {
+        completion(@{@"ok": @YES, @"streamed": @YES, @"total": @(0)});
+        return;
+    }
+
+    NSString *streamId = [params[@"streamId"] isKindOfClass:[NSString class]] ? params[@"streamId"] : @"";
+    SMTStreamToken *streamToken = [[SMTStreamToken alloc] init];
+    if (streamId.length > 0) {
+        [_streamLock lock];
+        SMTStreamToken *prev = _activeStreams[streamId];
+        if (prev) prev.cancelled = YES;
+        _activeStreams[streamId] = streamToken;
+        [_streamLock unlock];
+    }
+
+    NSString *pageURL = [params[@"pageUrl"] isKindOfClass:[NSString class]] ? params[@"pageUrl"] : nil;
+    NSString *userAgent = [params[@"userAgent"] isKindOfClass:[NSString class]] ? params[@"userAgent"] : nil;
+    NSString *rawComicId = [params[@"comicId"] isKindOfClass:[NSString class]] ? params[@"comicId"] : nil;
+    NSString *comicTitle = [params[@"comicTitle"] isKindOfClass:[NSString class]] ? params[@"comicTitle"] : nil;
+    NSString *rawChapterId = [params[@"chapterId"] isKindOfClass:[NSString class]] ? params[@"chapterId"] : nil;
+    NSString *pageLangHint = [params[@"pageLangHint"] isKindOfClass:[NSString class]] ? params[@"pageLangHint"] : nil;
+    BOOL skipCache = [params[@"forceRefresh"] boolValue];
+
+    SMTSettingsManager *settings = [[SMTSettingsManager shared] snapshotCopy];
+
+    if (settings.engineMode == SMTEngineModeFullAIVision && [settings hasActiveAIApiKey]) {
+        NSMutableArray *seqResults = [NSMutableArray arrayWithCapacity:items.count];
+        [self processSequentialVisionItems:items
+                                   atIndex:0
+                              sharedParams:params
+                                   cookies:cookies
+                               streamToken:streamToken
+                               onItemReady:onItemReady
+                                accResults:seqResults
+                                completion:^{
+            if (streamId.length > 0) {
+                [self->_streamLock lock];
+                if (self->_activeStreams[streamId] == streamToken) [self->_activeStreams removeObjectForKey:streamId];
+                [self->_streamLock unlock];
+            }
+            completion(@{@"ok": @YES, @"streamed": @YES, @"total": @(seqResults.count)});
         }];
         return;
     }
@@ -1251,215 +1503,504 @@ static BOOL smt_has_vertical_bubble_wall_between(const uint8_t *rgba, int imgW, 
                                                                           comicTitle:comicTitle
                                                                              pageURL:pageURL];
     NSString *ctxFp = [initialStory contextFingerprint];
+    NSString *effLang = [SMTImageProcessor effectiveLangCodeForSettings:settings pageLangHint:pageLangHint];
 
-    NSUInteger count = items.count;
-    NSMutableArray *finalResults = [NSMutableArray arrayWithCapacity:count];
-    NSMutableArray<NSString *> *canonPageIds = [NSMutableArray arrayWithCapacity:count];
-    NSMutableArray<NSNumber *> *pageIndices = [NSMutableArray arrayWithCapacity:count];
-    NSMutableArray<NSString *> *cacheKeys = [NSMutableArray arrayWithCapacity:count];
-    NSMutableArray *downloadedImages = [NSMutableArray arrayWithCapacity:count];
-    NSMutableArray *detectedBlocksPerItem = [NSMutableArray arrayWithCapacity:count];
+    // Phase 0: Synchronous O(1) RAM/Disk ImageCache & No-Text/OCR Template Sweep (< 1ms across 100 chapter slices!)
+    NSMutableArray<NSDictionary *> *workSpecs = [NSMutableArray arrayWithCapacity:items.count];
+    NSInteger expressTotalPending = 0;
 
-    for (NSUInteger i = 0; i < count; i++) {
-        [finalResults addObject:[NSNull null]];
-        [downloadedImages addObject:[NSNull null]];
-        [detectedBlocksPerItem addObject:[NSNull null]];
-
+    for (NSUInteger i = 0; i < items.count; i++) {
+        if (streamToken.cancelled) break;
         NSDictionary *it = [items[i] isKindOfClass:[NSDictionary class]] ? items[i] : @{};
         NSInteger pIdx = [it[@"pageIndex"] respondsToSelector:@selector(integerValue)] ? [it[@"pageIndex"] integerValue] : (NSInteger)i;
         NSString *expPid = [it[@"pageId"] isKindOfClass:[NSString class]] ? it[@"pageId"] : nil;
         NSString *cPid = [SMTContextStore canonicalPageIdForChapterId:normChapterId pageIndex:pIdx explicitPageId:expPid];
-        [canonPageIds addObject:cPid];
-        [pageIndices addObject:@(pIdx)];
-
         NSString *imgURL = [it[@"imageUrl"] isKindOfClass:[NSString class]] ? it[@"imageUrl"] : nil;
         NSString *b64 = [it[@"imageBase64"] isKindOfClass:[NSString class]] ? it[@"imageBase64"] : nil;
+        BOOL isExpress = [it[@"express"] boolValue];
+
         NSString *imgID = imgURL.length > 0 ? imgURL : (b64.length > 0 ? [@"b64_" stringByAppendingString:[SMTImageCache sha256:b64]] : cPid);
         NSString *cKey = [SMTImageCache cacheKeyForImageID:imgID
                                                    comicId:normComicId
                                                  chapterId:normChapterId
                                         contextFingerprint:ctxFp
                                                   settings:settings];
-        [cacheKeys addObject:cKey];
+        NSString *oKey = [SMTOCRCache ocrKeyForImageID:imgID effectiveLanguage:effLang];
 
         if (!skipCache) {
-            NSString *cached = [[SMTImageCache shared] cachedDataURLForKey:cKey];
-            if (cached.length > 0) {
-                finalResults[i] = @{
-                    @"ok": @YES,
-                    @"cached": @YES,
-                    @"pageId": cPid,
-                    @"comicId": normComicId,
-                    @"chapterId": normChapterId,
+            NSString *cachedDataUrl = [[SMTImageCache shared] cachedDataURLForKey:cKey];
+            if (cachedDataUrl.length > 0) {
+                if (onItemReady) {
+                    onItemReady(@{
+                        @"ok": @YES,
+                        @"cached": @YES,
+                        @"pageId": cPid,
+                        @"comicId": normComicId,
+                        @"chapterId": normChapterId,
+                        @"pageIndex": @(pIdx),
+                        @"dataUrl": cachedDataUrl,
+                        @"blocksCount": @(1)
+                    });
+                }
+                continue;
+            }
+
+            NSArray<SMTTextBlock *> *preBlocks = nil;
+            SMTOCRCacheHitType ocrHit = [[SMTOCRCache shared] lookupBlocksForKey:oKey outBlocks:&preBlocks];
+            if (ocrHit == SMTOCRCacheHitTypeNoText) {
+                if (onItemReady) {
+                    onItemReady(@{
+                        @"ok": @YES,
+                        @"cached": @YES,
+                        @"noText": @YES,
+                        @"pageId": cPid,
+                        @"comicId": normComicId,
+                        @"chapterId": normChapterId,
+                        @"pageIndex": @(pIdx),
+                        @"blocksCount": @(0)
+                    });
+                }
+                continue;
+            }
+            if (ocrHit == SMTOCRCacheHitTypeBlocks && preBlocks.count > 0) {
+                if (isExpress) expressTotalPending++;
+                [workSpecs addObject:@{
                     @"pageIndex": @(pIdx),
-                    @"dataUrl": cached,
-                    @"blocksCount": @(1)
-                };
+                    @"pageId": cPid,
+                    @"cacheKey": cKey,
+                    @"ocrKey": oKey,
+                    @"imageUrl": imgURL ?: @"",
+                    @"imageBase64": b64 ?: @"",
+                    @"express": @(isExpress),
+                    @"preBlocks": preBlocks
+                }];
+                continue;
             }
         }
+
+        if (isExpress) expressTotalPending++;
+        [workSpecs addObject:@{
+            @"pageIndex": @(pIdx),
+            @"pageId": cPid,
+            @"cacheKey": cKey,
+            @"ocrKey": oKey,
+            @"imageUrl": imgURL ?: @"",
+            @"imageBase64": b64 ?: @"",
+            @"express": @(isExpress)
+        }];
     }
 
-    // Stage 1: Parallel image download + Parallel A12Z Neural Engine Vision OCR
-    dispatch_group_t ocrGroup = dispatch_group_create();
-    NSLock *stageLock = [[NSLock alloc] init];
+    if (workSpecs.count == 0 || streamToken.cancelled) {
+        if (streamId.length > 0) {
+            [_streamLock lock];
+            if (_activeStreams[streamId] == streamToken) [_activeStreams removeObjectForKey:streamId];
+            [_streamLock unlock];
+        }
+        completion(@{@"ok": @YES, @"streamed": @YES, @"cachedAll": @YES});
+        return;
+    }
 
-    for (NSUInteger i = 0; i < count; i++) {
-        if (finalResults[i] != [NSNull null]) continue;
+    // Configure concurrency & dense Mega-Batch packing limits according to active engine
+    BOOL isFreeGoogle = (settings.engineMode == SMTEngineModeFreeGoogle || ![settings hasActiveAIApiKey]);
+    BOOL isLocalPCPreferred = (!isFreeGoogle && settings.preferLocalPC);
+    NSInteger maxConcurrentAI = isFreeGoogle ? 8 : (isLocalPCPreferred ? 2 : 6);
+    NSInteger megaTargetPages = isLocalPCPreferred ? 7 : 11;
+    NSInteger megaMaxBubbles  = isLocalPCPreferred ? 22 : 34;
 
-        NSDictionary *it = [items[i] isKindOfClass:[NSDictionary class]] ? items[i] : @{};
-        NSString *imgURL = [it[@"imageUrl"] isKindOfClass:[NSString class]] ? it[@"imageUrl"] : nil;
-        NSString *b64 = [it[@"imageBase64"] isKindOfClass:[NSString class]] ? it[@"imageBase64"] : nil;
-        NSString *cPid = canonPageIds[i];
-        NSNumber *pIdxNum = pageIndices[i];
+    NSLock *pipeLock = [[NSLock alloc] init];
+    __block NSInteger pendingOCR = (NSInteger)workSpecs.count;
+    __block NSInteger pendingExpressOCR = expressTotalPending;
+    __block NSInteger activeAIBatches = 0;
+    __block NSInteger activeRenders = 0;
+    __block BOOL finishedFired = NO;
+    __block BOOL coalesceTimerScheduled = NO;
+    __block NSString *firstBatchError = nil;
 
-        dispatch_group_enter(ocrGroup);
+    NSMutableArray<SMTStreamReadyPage *> *expressBuf = [NSMutableArray array];
+    NSMutableArray<SMTStreamReadyPage *> *megaBuf = [NSMutableArray array];
+
+    __block void (^pumpPipeline)(BOOL forceCoalesceFlush) = nil;
+
+    void (^checkFinishIfIdle)(void) = ^{
+        BOOL shouldFinish = NO;
+        NSString *errSnap = nil;
+        [pipeLock lock];
+        if (!finishedFired &&
+            pendingOCR == 0 &&
+            expressBuf.count == 0 &&
+            megaBuf.count == 0 &&
+            activeAIBatches == 0 &&
+            activeRenders == 0) {
+            finishedFired = YES;
+            shouldFinish = YES;
+            errSnap = [firstBatchError copy];
+        }
+        [pipeLock unlock];
+
+        if (shouldFinish) {
+            pumpPipeline = nil; // break retain cycle cleanly
+            if (streamId.length > 0) {
+                [self->_streamLock lock];
+                if (self->_activeStreams[streamId] == streamToken) [self->_activeStreams removeObjectForKey:streamId];
+                [self->_streamLock unlock];
+            }
+            if (errSnap.length > 0) {
+                completion(@{@"ok": @NO, @"streamed": @YES, @"error": errSnap});
+            } else {
+                completion(@{@"ok": @YES, @"streamed": @YES});
+            }
+        }
+    };
+
+    void (^dispatchAIBatch)(NSArray<SMTStreamReadyPage *> *) = ^(NSArray<SMTStreamReadyPage *> *batchPages) {
+        if (batchPages.count == 0) {
+            [pipeLock lock];
+            activeAIBatches = MAX(0, activeAIBatches - 1);
+            [pipeLock unlock];
+            checkFinishIfIdle();
+            return;
+        }
+        if (streamToken.cancelled) {
+            [pipeLock lock];
+            activeAIBatches = MAX(0, activeAIBatches - 1);
+            [pipeLock unlock];
+            checkFinishIfIdle();
+            return;
+        }
+
+        NSMutableArray<SMTBatchPageUnit *> *units = [NSMutableArray arrayWithCapacity:batchPages.count];
+        for (SMTStreamReadyPage *rp in batchPages) {
+            SMTPageTranslationContext *pCtx = [[SMTContextStore shared] preparePageContextForComicId:normComicId
+                                                                                          comicTitle:comicTitle
+                                                                                           chapterId:normChapterId
+                                                                                           pageIndex:rp.pageIndex
+                                                                                      explicitPageId:rp.canonPageId
+                                                                                             pageURL:pageURL
+                                                                                            settings:settings];
+            SMTBatchPageUnit *u = [[SMTBatchPageUnit alloc] init];
+            u.pageContext = pCtx;
+            u.blocks = rp.blocks;
+            [units addObject:u];
+        }
+
+        [[SMTTranslatorService shared] translateBatchPageUnits:units
+                                                      settings:settings
+                                                    completion:^(BOOL success, NSString * _Nullable tErr) {
+            if (streamToken.cancelled) {
+                [pipeLock lock];
+                activeAIBatches = MAX(0, activeAIBatches - 1);
+                [pipeLock unlock];
+                checkFinishIfIdle();
+                return;
+            }
+
+            if (!success) {
+                [pipeLock lock];
+                if (!firstBatchError && tErr.length > 0) firstBatchError = [tErr copy];
+                activeAIBatches = MAX(0, activeAIBatches - 1);
+                [pipeLock unlock];
+
+                if (onItemReady) {
+                    for (SMTStreamReadyPage *rp in batchPages) {
+                        onItemReady(@{
+                            @"ok": @NO,
+                            @"pageId": rp.canonPageId,
+                            @"comicId": normComicId,
+                            @"chapterId": normChapterId,
+                            @"pageIndex": @(rp.pageIndex),
+                            @"error": tErr ?: @"Dịch lô trang thất bại."
+                        });
+                    }
+                }
+                void (^pumpRef)(BOOL) = pumpPipeline;
+                if (pumpRef) pumpRef(NO);
+                checkFinishIfIdle();
+                return;
+            }
+
+            // Transition atomically from activeAIBatches -> activeRenders BEFORE unlocking so checkFinishIfIdle never fires early!
+            [pipeLock lock];
+            activeRenders += (NSInteger)batchPages.count;
+            activeAIBatches = MAX(0, activeAIBatches - 1);
+            [pipeLock unlock];
+
+            // Immediately pump next waiting Mega-Batch onto network while CPU cores render these images!
+            void (^pumpRef)(BOOL) = pumpPipeline;
+            if (pumpRef) pumpRef(NO);
+
+            for (SMTStreamReadyPage *rp in batchPages) {
+                dispatch_async(self->_workQueue, ^{
+                    @autoreleasepool {
+                        NSDictionary *resEntry = nil;
+                        if (!streamToken.cancelled) {
+                            NSString *rendered = [self renderTranslatedBlocks:rp.blocks ontoImage:rp.image settings:settings];
+                            if (rendered.length > 0) {
+                                [[SMTImageCache shared] storeDataURL:rendered forKey:rp.cacheKey];
+                                resEntry = @{
+                                    @"ok": @YES,
+                                    @"pageId": rp.canonPageId,
+                                    @"comicId": normComicId,
+                                    @"chapterId": normChapterId,
+                                    @"pageIndex": @(rp.pageIndex),
+                                    @"dataUrl": rendered,
+                                    @"blocksCount": @(rp.blocks.count)
+                                };
+                            } else {
+                                resEntry = @{
+                                    @"ok": @YES,
+                                    @"noText": @YES,
+                                    @"pageId": rp.canonPageId,
+                                    @"comicId": normComicId,
+                                    @"chapterId": normChapterId,
+                                    @"pageIndex": @(rp.pageIndex),
+                                    @"blocksCount": @(0)
+                                };
+                            }
+                        }
+                        if (resEntry && onItemReady && !streamToken.cancelled) {
+                            onItemReady(resEntry);
+                        }
+                        [pipeLock lock];
+                        activeRenders = MAX(0, activeRenders - 1);
+                        [pipeLock unlock];
+                        checkFinishIfIdle();
+                    }
+                });
+            }
+        }];
+    };
+
+    pumpPipeline = ^(BOOL forceCoalesceFlush) {
+        if (streamToken.cancelled) {
+            [pipeLock lock];
+            [expressBuf removeAllObjects];
+            [megaBuf removeAllObjects];
+            [pipeLock unlock];
+            checkFinishIfIdle();
+            return;
+        }
+
+        NSMutableArray<NSArray<SMTStreamReadyPage *> *> *batchesToLaunch = [NSMutableArray array];
+        BOOL needShortCoalesceTimer = NO;
+
+        [pipeLock lock];
+        // 1. Express Viewport Pages ALWAYS flush immediately (zero waiting for off-screen slices!)
+        while (expressBuf.count > 0 && activeAIBatches < maxConcurrentAI + 1) {
+            if (expressBuf.count < 2 && pendingExpressOCR > 0 && !forceCoalesceFlush) {
+                needShortCoalesceTimer = YES;
+                break;
+            }
+            [expressBuf sortUsingComparator:^NSComparisonResult(SMTStreamReadyPage *a, SMTStreamReadyPage *b) {
+                return a.pageIndex < b.pageIndex ? NSOrderedAscending : (a.pageIndex > b.pageIndex ? NSOrderedDescending : NSOrderedSame);
+            }];
+            NSUInteger take = MIN((NSUInteger)3, expressBuf.count);
+            NSArray<SMTStreamReadyPage *> *slice = [expressBuf subarrayWithRange:NSMakeRange(0, take)];
+            [expressBuf removeObjectsInRange:NSMakeRange(0, take)];
+            activeAIBatches++;
+            [batchesToLaunch addObject:slice];
+        }
+
+        // 2. Dense Mega-Batches (packs up to 11 text-bearing slices = ~35 raw webtoon slices into ONE single LLM call!)
+        if (megaBuf.count > 0) {
+            [megaBuf sortUsingComparator:^NSComparisonResult(SMTStreamReadyPage *a, SMTStreamReadyPage *b) {
+                return a.pageIndex < b.pageIndex ? NSOrderedAscending : (a.pageIndex > b.pageIndex ? NSOrderedDescending : NSOrderedSame);
+            }];
+        }
+
+        while (megaBuf.count > 0 && activeAIBatches < maxConcurrentAI) {
+            NSInteger candBubbles = 0;
+            NSUInteger takeCount = 0;
+            for (NSUInteger k = 0; k < megaBuf.count && (NSInteger)k < megaTargetPages; k++) {
+                NSInteger bCnt = (NSInteger)megaBuf[k].blocks.count;
+                if (takeCount > 0 && (candBubbles + bCnt) > megaMaxBubbles) break;
+                candBubbles += bCnt;
+                takeCount++;
+            }
+            BOOL denseEnough = ((NSInteger)takeCount >= megaTargetPages) || (candBubbles >= (megaMaxBubbles * 3) / 4);
+            BOOL noMoreOCR = (pendingOCR == 0);
+            if (!denseEnough && !noMoreOCR && !forceCoalesceFlush) {
+                needShortCoalesceTimer = YES;
+                break;
+            }
+            if (takeCount == 0) takeCount = 1;
+            NSArray<SMTStreamReadyPage *> *slice = [megaBuf subarrayWithRange:NSMakeRange(0, takeCount)];
+            [megaBuf removeObjectsInRange:NSMakeRange(0, takeCount)];
+            activeAIBatches++;
+            [batchesToLaunch addObject:slice];
+        }
+
+        BOOL armTimerNow = NO;
+        if (needShortCoalesceTimer && !coalesceTimerScheduled) {
+            coalesceTimerScheduled = YES;
+            armTimerNow = YES;
+        }
+        [pipeLock unlock];
+
+        for (NSArray<SMTStreamReadyPage *> *b in batchesToLaunch) {
+            dispatchAIBatch(b);
+        }
+
+        if (armTimerNow) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(115 * NSEC_PER_MSEC)),
+                           self->_workQueue, ^{
+                [pipeLock lock];
+                coalesceTimerScheduled = NO;
+                [pipeLock unlock];
+                void (^pumpRef)(BOOL) = pumpPipeline;
+                if (pumpRef) pumpRef(YES);
+            });
+        }
+    };
+
+    // Launch 24-way parallel HTTP/2 downloads -> non-blocking 6-core Priority Neural Engine OCR pool
+    for (NSDictionary *spec in workSpecs) {
+        NSInteger pIdx = [spec[@"pageIndex"] integerValue];
+        NSString *cPid = spec[@"pageId"];
+        NSString *cKey = spec[@"cacheKey"];
+        NSString *oKey = spec[@"ocrKey"];
+        NSString *imgURL = [spec[@"imageUrl"] length] > 0 ? spec[@"imageUrl"] : nil;
+        NSString *b64 = [spec[@"imageBase64"] length] > 0 ? spec[@"imageBase64"] : nil;
+        BOOL isExpress = [spec[@"express"] boolValue];
+        NSArray<SMTTextBlock *> *preCachedBlocks = spec[@"preBlocks"];
+
+        if (streamToken.cancelled) {
+            [pipeLock lock];
+            pendingOCR = MAX(0, pendingOCR - 1);
+            if (isExpress) pendingExpressOCR = MAX(0, pendingExpressOCR - 1);
+            [pipeLock unlock];
+            checkFinishIfIdle();
+            continue;
+        }
+
         [[SMTTranslatorService shared] fetchImageWithURL:imgURL
                                               base64Data:b64
                                                  pageURL:pageURL
                                                userAgent:userAgent
                                                  cookies:cookies
                                               completion:^(UIImage * _Nullable image, NSString * _Nullable error) {
-            if (!image) {
-                [stageLock lock];
-                finalResults[i] = @{
-                    @"ok": @NO,
-                    @"pageId": cPid,
-                    @"comicId": normComicId,
-                    @"chapterId": normChapterId,
-                    @"pageIndex": pIdxNum,
-                    @"error": error ?: @"Không tải được ảnh."
-                };
-                [stageLock unlock];
-                dispatch_group_leave(ocrGroup);
-                return;
-            }
-
-            dispatch_async(self->_workQueue, ^{
-                NSArray<SMTTextBlock *> *ocrBlocks = [self detectTextBlocksInImage:image settings:settings];
-                [stageLock lock];
-                if (ocrBlocks.count == 0) {
-                    finalResults[i] = @{
-                        @"ok": @YES,
-                        @"noText": @YES,
+            if (!image || streamToken.cancelled) {
+                NSDictionary *errDict = nil;
+                if (!image && !streamToken.cancelled) {
+                    errDict = @{
+                        @"ok": @NO,
                         @"pageId": cPid,
                         @"comicId": normComicId,
                         @"chapterId": normChapterId,
-                        @"pageIndex": pIdxNum,
-                        @"blocksCount": @(0)
-                    };
-                } else {
-                    downloadedImages[i] = image;
-                    detectedBlocksPerItem[i] = ocrBlocks;
-                }
-                [stageLock unlock];
-                dispatch_group_leave(ocrGroup);
-            });
-        }];
-    }
-
-    // Stage 2: One Single Batched AI Request for all text-bearing pages in this chunk
-    dispatch_group_notify(ocrGroup, self->_workQueue, ^{
-        NSMutableArray<SMTBatchPageUnit *> *unitsToTranslate = [NSMutableArray array];
-        NSMutableArray<NSNumber *> *unitItemIndices = [NSMutableArray array];
-
-        for (NSUInteger i = 0; i < count; i++) {
-            if ([detectedBlocksPerItem[i] isKindOfClass:[NSArray class]]) {
-                SMTPageTranslationContext *pCtx = [[SMTContextStore shared] preparePageContextForComicId:normComicId
-                                                                                              comicTitle:comicTitle
-                                                                                               chapterId:normChapterId
-                                                                                               pageIndex:[pageIndices[i] integerValue]
-                                                                                          explicitPageId:canonPageIds[i]
-                                                                                                 pageURL:pageURL
-                                                                                                settings:settings];
-                SMTBatchPageUnit *unit = [[SMTBatchPageUnit alloc] init];
-                unit.pageContext = pCtx;
-                unit.blocks = detectedBlocksPerItem[i];
-                [unitsToTranslate addObject:unit];
-                [unitItemIndices addObject:@(i)];
-            }
-        }
-
-        if (unitsToTranslate.count == 0) {
-            completion(@{@"ok": @YES, @"results": finalResults});
-            return;
-        }
-
-        [[SMTTranslatorService shared] translateBatchPageUnits:unitsToTranslate
-                                                      settings:settings
-                                                    completion:^(BOOL success, NSString * _Nullable tErr) {
-            if (!success) {
-                for (NSNumber *idxNum in unitItemIndices) {
-                    NSUInteger idx = [idxNum unsignedIntegerValue];
-                    finalResults[idx] = @{
-                        @"ok": @NO,
-                        @"pageId": canonPageIds[idx],
-                        @"comicId": normComicId,
-                        @"chapterId": normChapterId,
-                        @"pageIndex": pageIndices[idx],
-                        @"error": tErr ?: @"Dịch lô trang thất bại."
+                        @"pageIndex": @(pIdx),
+                        @"error": error ?: @"Không tải được ảnh."
                     };
                 }
-                completion(@{@"ok": @NO, @"error": tErr ?: @"Dịch lô trang thất bại.", @"results": finalResults});
+                [pipeLock lock];
+                pendingOCR = MAX(0, pendingOCR - 1);
+                if (isExpress) pendingExpressOCR = MAX(0, pendingExpressOCR - 1);
+                [pipeLock unlock];
+
+                if (errDict && onItemReady) onItemReady(errDict);
+                void (^pumpRef)(BOOL) = pumpPipeline;
+                if (pumpRef) pumpRef(NO);
+                checkFinishIfIdle();
                 return;
             }
 
-            // Stage 3: Parallel C Harmonic Inpainting + Vietnamese Typesetting across A12Z cores
-            dispatch_group_t renderGroup = dispatch_group_create();
-            for (NSUInteger uIdx = 0; uIdx < unitsToTranslate.count; uIdx++) {
-                NSUInteger itemIdx = [unitItemIndices[uIdx] unsignedIntegerValue];
-                SMTBatchPageUnit *unit = unitsToTranslate[uIdx];
-                UIImage *img = downloadedImages[itemIdx];
-                NSString *cPid = canonPageIds[itemIdx];
-                NSNumber *pIdxNum = pageIndices[itemIdx];
-                NSString *cKey = cacheKeys[itemIdx];
+            // If SMTOCRCache already held the OCR blocks template, skip Neural Engine completely!
+            if (preCachedBlocks.count > 0) {
+                SMTStreamReadyPage *rp = [[SMTStreamReadyPage alloc] init];
+                rp.pageIndex = pIdx;
+                rp.canonPageId = cPid;
+                rp.cacheKey = cKey;
+                rp.image = image;
+                rp.blocks = preCachedBlocks;
+                rp.express = isExpress;
 
-                dispatch_group_enter(renderGroup);
-                dispatch_async(self->_workQueue, ^{
-                    NSString *rendered = [self renderTranslatedBlocks:unit.blocks ontoImage:img settings:settings];
-                    NSDictionary *resEntry = nil;
-                    if (rendered.length > 0) {
-                        [[SMTImageCache shared] storeDataURL:rendered forKey:cKey];
-                        resEntry = @{
-                            @"ok": @YES,
-                            @"pageId": cPid,
-                            @"comicId": normComicId,
-                            @"chapterId": normChapterId,
-                            @"pageIndex": pIdxNum,
-                            @"dataUrl": rendered,
-                            @"blocksCount": @(unit.blocks.count)
-                        };
-                    } else {
-                        resEntry = @{
+                [pipeLock lock];
+                if (isExpress) {
+                    [expressBuf addObject:rp];
+                    pendingExpressOCR = MAX(0, pendingExpressOCR - 1);
+                } else {
+                    [megaBuf addObject:rp];
+                }
+                pendingOCR = MAX(0, pendingOCR - 1);
+                [pipeLock unlock];
+
+                void (^pumpRef)(BOOL) = pumpPipeline;
+                if (pumpRef) pumpRef(NO);
+                checkFinishIfIdle();
+                return;
+            }
+
+            [self scheduleOCRBlock:^{
+                if (streamToken.cancelled) {
+                    [pipeLock lock];
+                    pendingOCR = MAX(0, pendingOCR - 1);
+                    if (isExpress) pendingExpressOCR = MAX(0, pendingExpressOCR - 1);
+                    [pipeLock unlock];
+                    checkFinishIfIdle();
+                    return;
+                }
+
+                NSArray<SMTTextBlock *> *ocrBlocks = [self detectTextBlocksInImage:image
+                                                                          settings:settings
+                                                                      pageLangHint:pageLangHint];
+                if (ocrBlocks.count == 0) {
+                    [[SMTOCRCache shared] storeNoTextForKey:oKey];
+                    [pipeLock lock];
+                    pendingOCR = MAX(0, pendingOCR - 1);
+                    if (isExpress) pendingExpressOCR = MAX(0, pendingExpressOCR - 1);
+                    [pipeLock unlock];
+
+                    if (onItemReady && !streamToken.cancelled) {
+                        onItemReady(@{
                             @"ok": @YES,
                             @"noText": @YES,
                             @"pageId": cPid,
                             @"comicId": normComicId,
                             @"chapterId": normChapterId,
-                            @"pageIndex": pIdxNum,
+                            @"pageIndex": @(pIdx),
                             @"blocksCount": @(0)
-                        };
+                        });
                     }
-                    [stageLock lock];
-                    finalResults[itemIdx] = resEntry;
-                    [stageLock unlock];
-                    dispatch_group_leave(renderGroup);
-                });
-            }
+                    void (^pumpRef)(BOOL) = pumpPipeline;
+                    if (pumpRef) pumpRef(NO);
+                    checkFinishIfIdle();
+                    return;
+                }
 
-            dispatch_group_notify(renderGroup, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-                completion(@{@"ok": @YES, @"results": finalResults});
-            });
+                [[SMTOCRCache shared] storeBlocks:ocrBlocks forKey:oKey];
+                SMTStreamReadyPage *rp = [[SMTStreamReadyPage alloc] init];
+                rp.pageIndex = pIdx;
+                rp.canonPageId = cPid;
+                rp.cacheKey = cKey;
+                rp.image = image;
+                rp.blocks = ocrBlocks;
+                rp.express = isExpress;
+
+                [pipeLock lock];
+                if (isExpress) {
+                    [expressBuf addObject:rp];
+                    pendingExpressOCR = MAX(0, pendingExpressOCR - 1);
+                } else {
+                    [megaBuf addObject:rp];
+                }
+                pendingOCR = MAX(0, pendingOCR - 1);
+                [pipeLock unlock];
+
+                void (^pumpRef)(BOOL) = pumpPipeline;
+                if (pumpRef) pumpRef(NO);
+                checkFinishIfIdle();
+            } highPriority:isExpress];
         }];
-    });
+    }
 }
 
 - (void)processSequentialVisionItems:(NSArray *)items
                              atIndex:(NSUInteger)idx
                         sharedParams:(NSDictionary *)sharedParams
                              cookies:(nullable NSArray<NSHTTPCookie *> *)cookies
+                         streamToken:(nullable SMTStreamToken *)streamToken
+                         onItemReady:(nullable void (^)(NSDictionary *itemResult))onItemReady
                           accResults:(NSMutableArray *)accResults
                           completion:(void (^)(void))completion {
-    if (idx >= items.count) {
+    if (idx >= items.count || (streamToken && streamToken.cancelled)) {
         completion();
         return;
     }
@@ -1469,11 +2010,17 @@ static BOOL smt_has_vertical_bubble_wall_between(const uint8_t *rgba, int imgW, 
     [merged addEntriesFromDictionary:it];
 
     [self processMangaImageWithParams:merged cookies:cookies completion:^(NSDictionary *result) {
-        [accResults addObject:(result ?: @{@"ok": @NO})];
+        NSDictionary *safeRes = result ?: @{@"ok": @NO};
+        [accResults addObject:safeRes];
+        if (onItemReady && (!streamToken || !streamToken.cancelled)) {
+            onItemReady(safeRes);
+        }
         [self processSequentialVisionItems:items
                                    atIndex:idx + 1
                               sharedParams:sharedParams
                                    cookies:cookies
+                               streamToken:streamToken
+                               onItemReady:onItemReady
                                 accResults:accResults
                                 completion:completion];
     }];

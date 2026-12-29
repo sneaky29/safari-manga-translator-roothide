@@ -46,6 +46,7 @@
     skipOutsideBubbleSFX: false,
     autoLearnStoryContext: true,
     autoTranslateTitles: true,
+    prefetchNextChapter: true,
   };
 
   let storyContext = {
@@ -80,6 +81,15 @@
   let batchDone = 0;
   let lastErrorToastAt = 0;
   let firstVisiblePaintedInSession = false;
+
+  // HyperStream & 120Hz Blob ObjectURL state
+  let streamSeqCounter = 0;
+  let activeBatchStreamId = '';
+  const activeStreamRegistry = new Map(); // streamId -> Map<pageId, { el, st, origUrl, isBatch, navGen }>
+  const activeLiveStreamIds = new Set();
+  const activeBlobUrls = new Set();
+  const prefetchedChapterUrls = new Set();
+  let nextChapPrefetchInFlight = false;
 
   const LAZY_ATTRS = [
     'data-src',
@@ -135,10 +145,34 @@
     return s;
   }
 
-  function deriveReadingContext() {
+  function detectPageLanguageHint(sampleText) {
+    const htmlLang = ((document.documentElement && document.documentElement.lang) || '').toLowerCase();
+    if (htmlLang.startsWith('ko')) return 'ko';
+    if (htmlLang.startsWith('ja')) return 'ja';
+    if (htmlLang.startsWith('zh')) return 'zh';
+
     const host = normalizeMirrorHost(location.hostname);
-    const pathname = location.pathname || '/';
-    const params = new URLSearchParams(location.search || '');
+    if (/newxtoon|newtoki|manatoki|booktoki|toonkor|naver|kakao|toptoon|lezhin|bomtoon|ridibooks/.test(host)) {
+      return 'ko';
+    }
+    if (/baozimh|colamanga|kuaikan|ac\.qq|manhuagui|dongman/.test(host)) {
+      return 'zh';
+    }
+    if (/rawkuma|klmanga|lhscan|welovemanga|pixiv|comic-walker|shonenjump|tonarinoyj/.test(host)) {
+      return 'ja';
+    }
+
+    const probe = String(sampleText || document.title || '');
+    if (/[가-힣]/.test(probe)) return 'ko';
+    if (/[ぁ-んァ-ン]/.test(probe)) return 'ja';
+    if (/[一-龯]/.test(probe)) return 'zh';
+    return 'auto';
+  }
+
+  function deriveReadingContextForLocation(locObj, docRef) {
+    const host = normalizeMirrorHost(locObj.hostname);
+    const pathname = locObj.pathname || '/';
+    const params = new URLSearchParams(locObj.search || '');
 
     const chapQueryKeys = ['no', 'ep', 'episode', 'chapter', 'ch', 'cid', 'chapter_id', 'wr_id'];
     const keptChapParams = [];
@@ -148,14 +182,16 @@
     const chapterId = `${host}::${pathname}${keptChapParams.length ? '?' + keptChapParams.join('&') : ''}`;
 
     let rawDocTitle = '';
-    const domSeriesH1 = document.querySelector('h1#comic-title');
-    const ogTitle = document.querySelector('meta[property="og:title"]');
-    if (domSeriesH1 && domSeriesH1.textContent && domSeriesH1.textContent.trim()) {
-      rawDocTitle = (domSeriesH1.dataset && domSeriesH1.dataset.smtOrigText) || domSeriesH1.textContent.trim();
-    } else if (ogTitle && ogTitle.content) {
-      rawDocTitle = ogTitle.content;
-    } else if (document.title) {
-      rawDocTitle = document.title;
+    if (docRef) {
+      const domSeriesH1 = docRef.querySelector('h1#comic-title');
+      const ogTitle = docRef.querySelector('meta[property="og:title"]');
+      if (domSeriesH1 && domSeriesH1.textContent && domSeriesH1.textContent.trim()) {
+        rawDocTitle = (domSeriesH1.dataset && domSeriesH1.dataset.smtOrigText) || domSeriesH1.textContent.trim();
+      } else if (ogTitle && ogTitle.content) {
+        rawDocTitle = ogTitle.content;
+      } else if (docRef.title) {
+        rawDocTitle = docRef.title;
+      }
     }
     const cleanSeriesTitle = stripEpisodeSuffix(rawDocTitle).slice(0, 90);
 
@@ -194,15 +230,20 @@
 
     seriesSlug = seriesSlug.toLowerCase().replace(/\s+/g, '-').slice(0, 100) || 'series';
     const comicId = `${host}::${seriesSlug}`;
-    const chapHash = 'ch' + fnv1aHex(chapterId);
+    const chapHash = fnv1aHex(chapterId).slice(0, 4);
 
     return {
       comicId,
       comicTitle: cleanSeriesTitle || seriesSlug,
       chapterId,
       chapHash,
+      pageLangHint: detectPageLanguageHint(cleanSeriesTitle),
       sessionKey: `${comicId}||${chapterId}`,
     };
+  }
+
+  function deriveReadingContext() {
+    return deriveReadingContextForLocation(location, document);
   }
 
   function getActiveReadingContext() {
@@ -225,6 +266,8 @@
       firstVisiblePaintedInSession = false;
       batchCancelRequested = true;
       batchRunning = false;
+      cancelAllActiveNativeStreams();
+      revokeAllActiveBlobUrls();
       queue.length = 0;
       trackedElements.clear();
       showingOriginal = false;
@@ -232,14 +275,14 @@
       refreshSettingsFromNative().then(() => {
         updateUIState();
         if (settings.autoTranslateTitles !== false) {
-          scheduleAutoTitleTranslation(260);
+          scheduleAutoTitleTranslation(180);
         }
         if (liveScrollActive || settings.autoTranslateOnScroll) {
           setTimeout(() => {
             if (scanComicPanels(true).length >= 2) {
               startLiveScrollObserver();
             }
-          }, 480);
+          }, 260);
         }
       });
     }
@@ -294,6 +337,7 @@
       const rawAttrSrc = img.getAttribute('src') || '';
       if (
         rawAttrSrc === st.translatedDataUrl ||
+        (st.translatedBlobUrl && (rawAttrSrc === st.translatedBlobUrl || img.currentSrc === st.translatedBlobUrl)) ||
         rawAttrSrc === st.origSrcAttr ||
         rawAttrSrc === st.origUrl ||
         img.currentSrc === st.origUrl
@@ -467,7 +511,7 @@
         }
         st.sessionKey = ctx.sessionKey;
         st.pageIndex = pageIndex;
-        st.pageId = `${ctx.chapHash}_p${pageIndex}`;
+        st.pageId = `${ctx.chapHash}_${pageIndex}`;
         found.push(el);
       }
     }
@@ -486,12 +530,42 @@
           status: 'idle',
           sessionKey: ctx.sessionKey,
           pageIndex: 0,
-          pageId: `${ctx.chapHash}_p0`,
+          pageId: `${ctx.chapHash}_0`,
         };
         panelState.set(el, st);
       }
     }
     return st;
+  }
+
+  function dataUrlToBlobUrl(dataUrl) {
+    if (!dataUrl || !dataUrl.startsWith('data:image/')) return '';
+    try {
+      const comma = dataUrl.indexOf(',');
+      if (comma < 0) return '';
+      const mimeMatch = dataUrl.slice(5, comma).match(/^([^;]+)/);
+      const mime = (mimeMatch && mimeMatch[1]) || 'image/jpeg';
+      const binStr = atob(dataUrl.slice(comma + 1));
+      const len = binStr.length;
+      const bytes = new Uint8Array(len);
+      for (let i = 0; i < len; i++) {
+        bytes[i] = binStr.charCodeAt(i);
+      }
+      const blobUrl = URL.createObjectURL(new Blob([bytes], { type: mime }));
+      activeBlobUrls.add(blobUrl);
+      return blobUrl;
+    } catch (_) {
+      return '';
+    }
+  }
+
+  function revokeAllActiveBlobUrls() {
+    for (const u of activeBlobUrls) {
+      try {
+        URL.revokeObjectURL(u);
+      } catch (_) {}
+    }
+    activeBlobUrls.clear();
   }
 
   async function blobUrlToBase64(blobUrl) {
@@ -516,8 +590,18 @@
       st = {};
       panelState.set(el, st);
     }
+    if (st.translatedBlobUrl && st.translatedDataUrl !== dataUrl) {
+      try {
+        URL.revokeObjectURL(st.translatedBlobUrl);
+        activeBlobUrls.delete(st.translatedBlobUrl);
+      } catch (_) {}
+      st.translatedBlobUrl = '';
+    }
     st.origUrl = origUrl || st.origUrl || '';
     st.translatedDataUrl = dataUrl;
+    if (!st.translatedBlobUrl && el.tagName === 'IMG') {
+      st.translatedBlobUrl = dataUrlToBlobUrl(dataUrl);
+    }
     st.status = 'done';
     firstVisiblePaintedInSession = true;
     trackedElements.add(el);
@@ -564,17 +648,33 @@
 
     if (!showingOriginal) {
       el.removeAttribute('srcset');
-      el.setAttribute('src', dataUrl);
+      const fastSrc = st.translatedBlobUrl || dataUrl;
+      if (st.translatedBlobUrl && !st.installedBlobFallback) {
+        st.installedBlobFallback = true;
+        el.addEventListener(
+          'error',
+          () => {
+            if (!showingOriginal && st.translatedDataUrl && el.getAttribute('src') === st.translatedBlobUrl) {
+              el.setAttribute('src', st.translatedDataUrl);
+            }
+          },
+          { once: true }
+        );
+      }
+      el.setAttribute('src', fastSrc);
     }
   }
 
   function resetAllPanelsToOriginalForRetranslate() {
     toggleShowOriginal(true);
+    revokeAllActiveBlobUrls();
     for (const el of trackedElements) {
       const st = panelState.get(el);
       if (st) {
         st.status = 'idle';
         st.translatedDataUrl = '';
+        st.translatedBlobUrl = '';
+        st.installedBlobFallback = false;
       }
     }
     trackedElements.clear();
@@ -617,55 +717,111 @@
         if (st.pictureSources) {
           for (const ps of st.pictureSources) ps.el.removeAttribute('srcset');
         }
-        el.setAttribute('src', st.translatedDataUrl);
+        el.setAttribute('src', st.translatedBlobUrl || st.translatedDataUrl);
       }
     }
     updateUIState();
   }
 
-  // ======================== TURBO MULTI-PAGE CHUNK QUEUE ========================
+  // ======================== HYPERTURBO x100 WHOLE-CHAPTER & LIVE-SCROLL STREAMING ENGINE ========================
 
-  function enqueuePanel(el, opts = {}) {
-    if (!el || !el.isConnected) return false;
-    handleChapterOrComicNavigationIfNeeded();
-    const ctx = getActiveReadingContext();
-    const st = ensurePanelIndexed(el);
-
-    if (!opts.forceRefresh && (st.status === 'queued' || st.status === 'working' || st.status === 'done' || st.status === 'notext')) {
-      return false;
+  function cancelNativeStreamById(sid) {
+    if (!sid) return;
+    const reg = activeStreamRegistry.get(sid);
+    if (reg) {
+      for (const entry of reg.values()) {
+        setElementSpinner(entry.el, false);
+        if (entry.st && (entry.st.status === 'queued' || entry.st.status === 'working')) {
+          entry.st.status = 'idle';
+        }
+      }
+      activeStreamRegistry.delete(sid);
     }
-    st.status = 'queued';
-    const item = {
-      el,
-      forceRefresh: !!opts.forceRefresh,
-      isBatch: !!opts.isBatch,
-      priority: !!opts.priority,
-      navGen: navigationGeneration,
-      comicId: ctx.comicId,
-      comicTitle: ctx.comicTitle,
-      chapterId: ctx.chapterId,
-      pageIndex: st.pageIndex,
-      pageId: st.pageId,
-    };
+    activeLiveStreamIds.delete(sid);
+    if (activeBatchStreamId === sid) activeBatchStreamId = '';
+    callNative({ action: 'cancelChapterStream', streamId: sid }).catch(() => {});
+  }
 
-    queue.push(item);
-    queue.sort((a, b) => {
-      if (a.priority !== b.priority) return a.priority ? -1 : 1;
-      return a.pageIndex - b.pageIndex;
-    });
+  function cancelAllActiveNativeStreams() {
+    const allIds = Array.from(activeStreamRegistry.keys());
+    for (const sid of allIds) {
+      const reg = activeStreamRegistry.get(sid);
+      if (reg) {
+        for (const entry of reg.values()) {
+          setElementSpinner(entry.el, false);
+          if (entry.st && (entry.st.status === 'queued' || entry.st.status === 'working')) {
+            entry.st.status = 'idle';
+          }
+        }
+      }
+    }
+    activeStreamRegistry.clear();
+    activeLiveStreamIds.clear();
+    activeBatchStreamId = '';
+    callNative({ action: 'cancelChapterStream' }).catch(() => {});
+  }
 
-    if (!opts.deferPump) {
-      pumpQueue();
+  function countPendingStreamItems() {
+    let total = 0;
+    for (const reg of activeStreamRegistry.values()) {
+      total += reg.size;
+    }
+    return total + activeWorkers + queue.length;
+  }
+
+  // Direct Native -> WebKit Push Callback: paints each translated panel the EXACT millisecond it finishes rendering!
+  window.__SMT_ON_STREAM_ITEM__ = function (evt) {
+    if (!evt || !evt.streamId || !evt.item) return;
+    const reg = activeStreamRegistry.get(evt.streamId);
+    if (!reg) return;
+    const pageRes = evt.item;
+    const entry = reg.get(pageRes.pageId);
+    if (!entry) return;
+    reg.delete(pageRes.pageId);
+
+    const { el, st, origUrl, isBatch, navGen } = entry;
+    setElementSpinner(el, false);
+
+    if (navGen === navigationGeneration && el && el.isConnected) {
+      let urlChanged = false;
+      if (el.tagName === 'IMG' && origUrl) {
+        const curResolved = resolveImageUrl(el, false);
+        if (curResolved && curResolved !== origUrl) urlChanged = true;
+      }
+      if (urlChanged) {
+        st.status = 'idle';
+      } else if (pageRes.ok) {
+        if (pageRes.dataUrl) {
+          applyTranslatedImageToElement(el, pageRes.dataUrl, origUrl);
+        } else if (pageRes.noText) {
+          st.status = 'notext';
+        }
+      } else {
+        st.status = 'error';
+        if (pageRes.error) {
+          const now = Date.now();
+          if (now - lastErrorToastAt > 6500) {
+            lastErrorToastAt = now;
+            showToast('⚠️ ' + pageRes.error, 3800);
+          }
+        }
+      }
+    } else if (st) {
+      st.status = 'idle';
+    }
+
+    if (isBatch && batchRunning && navGen === navigationGeneration) {
+      batchDone++;
+      updateBatchPill();
     }
     updateUIState();
-    return true;
-  }
+  };
 
   async function extractPanelSourcePayload(el, st) {
     let imageUrl = '';
     let imageBase64 = '';
     if (el.tagName === 'CANVAS') {
-      const origData = st.origCanvasData || el.toDataURL('image/jpeg', 0.90);
+      const origData = st.origCanvasData || el.toDataURL('image/jpeg', 0.88);
       st.origCanvasData = origData;
       imageBase64 = origData;
     } else {
@@ -681,195 +837,339 @@
     return { imageUrl, imageBase64 };
   }
 
-  async function processChunkItems(chunk) {
-    if (!chunk || chunk.length === 0) return;
-    const lead = chunk[0];
-    const { navGen, comicId, comicTitle, chapterId } = lead;
+  async function launchHyperStreamForPanelSpecs(panelSpecs, opts = {}) {
+    if (!panelSpecs || panelSpecs.length === 0) return;
+    handleChapterOrComicNavigationIfNeeded();
+    const ctx = getActiveReadingContext();
+    const navGen = navigationGeneration;
+    const isBatch = !!opts.isBatch;
+    const forceRefresh = !!opts.forceRefresh;
+    const streamId = `hs_${navGen}_${++streamSeqCounter}`;
 
-    const validEntries = [];
-    for (const item of chunk) {
-      const st = panelState.get(item.el) || {};
-      if (!item.el.isConnected || item.navGen !== navigationGeneration || (item.isBatch && batchCancelRequested)) {
-        st.status = 'idle';
+    const regMap = new Map();
+    const payloadItems = [];
+
+    for (const spec of panelSpecs) {
+      const el = spec.el;
+      if (!el || !el.isConnected) continue;
+      const st = ensurePanelIndexed(el);
+      if (!forceRefresh && (st.status === 'working' || st.status === 'queued' || st.status === 'done' || st.status === 'notext')) {
         continue;
       }
       st.status = 'working';
-      setElementSpinner(item.el, true);
+      if (spec.express) setElementSpinner(el, true);
+
       try {
-        const src = await extractPanelSourcePayload(item.el, st);
-        if (!src) {
+        const src = await extractPanelSourcePayload(el, st);
+        if (!src || (!src.imageUrl && !src.imageBase64)) {
           st.status = 'idle';
-          setElementSpinner(item.el, false);
-          if (item.isBatch && batchRunning && navGen === navigationGeneration) {
+          setElementSpinner(el, false);
+          if (isBatch && batchRunning && navGen === navigationGeneration) {
             batchDone++;
             updateBatchPill();
           }
           continue;
         }
-        validEntries.push({
-          item,
+        regMap.set(st.pageId, {
+          el,
           st,
+          origUrl: src.imageUrl,
+          isBatch,
+          navGen,
+        });
+        payloadItems.push({
+          pageIndex: st.pageIndex,
+          pageId: st.pageId,
           imageUrl: src.imageUrl,
           imageBase64: src.imageBase64,
+          express: !!spec.express,
         });
       } catch (_) {
         st.status = 'error';
-        setElementSpinner(item.el, false);
-        if (item.isBatch && batchRunning && navGen === navigationGeneration) {
+        setElementSpinner(el, false);
+        if (isBatch && batchRunning && navGen === navigationGeneration) {
           batchDone++;
           updateBatchPill();
         }
       }
     }
 
-    if (validEntries.length === 0) {
+    if (payloadItems.length === 0) {
+      if (isBatch && batchRunning && batchDone >= batchTotal) {
+        finishBatchPretranslate();
+      }
       updateUIState();
       return;
     }
 
-    try {
-      const batchPayloadItems = validEntries.map((ve) => ({
-        pageIndex: ve.item.pageIndex,
-        pageId: ve.item.pageId,
-        imageUrl: ve.imageUrl,
-        imageBase64: ve.imageBase64,
-      }));
+    activeStreamRegistry.set(streamId, regMap);
+    if (isBatch) {
+      activeBatchStreamId = streamId;
+    } else {
+      activeLiveStreamIds.add(streamId);
+    }
+    updateUIState();
 
-      const res = await callNative({
-        action: 'translateImageBatch',
-        comicId,
-        comicTitle,
-        chapterId,
+    try {
+      const summary = await callNative({
+        action: 'translateChapterStream',
+        streamId,
+        comicId: ctx.comicId,
+        comicTitle: ctx.comicTitle,
+        chapterId: ctx.chapterId,
+        pageLangHint: ctx.pageLangHint,
         pageUrl: location.href,
         userAgent: navigator.userAgent,
-        forceRefresh: validEntries.some((ve) => ve.item.forceRefresh),
-        items: batchPayloadItems,
+        forceRefresh,
+        items: payloadItems,
       });
 
-      const resultsArr = res && Array.isArray(res.results) ? res.results : [];
-      const resultByPageId = new Map();
-      for (const r of resultsArr) {
-        if (r && r.pageId) resultByPageId.set(r.pageId, r);
-      }
-
-      let firstErr = (res && !res.ok && res.error) ? res.error : '';
-
-      for (const ve of validEntries) {
-        const { item, st, imageUrl } = ve;
-        setElementSpinner(item.el, false);
-
-        if (navGen !== navigationGeneration || !item.el.isConnected) {
-          st.status = 'idle';
-          continue;
-        }
-        if (item.el.tagName === 'IMG' && imageUrl) {
-          const curResolved = resolveImageUrl(item.el, false);
-          if (curResolved && curResolved !== imageUrl) {
-            st.status = 'idle';
-            continue;
-          }
-        }
-
-        const pageRes = resultByPageId.get(item.pageId);
-        if (pageRes && pageRes.ok) {
-          if (pageRes.dataUrl) {
-            applyTranslatedImageToElement(item.el, pageRes.dataUrl, imageUrl);
-          } else if (pageRes.noText) {
-            st.status = 'notext';
-          }
-        } else {
-          st.status = 'error';
-          if (!firstErr && pageRes && pageRes.error) firstErr = pageRes.error;
-        }
-      }
-
-      if (firstErr) {
+      if (summary && !summary.ok && summary.error) {
         const now = Date.now();
         if (now - lastErrorToastAt > 6500) {
           lastErrorToastAt = now;
-          showToast('⚠️ ' + firstErr, 4000);
+          showToast('⚠️ ' + summary.error, 3800);
         }
       }
     } catch (_) {
-      for (const ve of validEntries) {
-        setElementSpinner(ve.item.el, false);
-        ve.st.status = 'error';
+      // Clean up any leftover entries if bridge threw unexpectedly
+      for (const entry of regMap.values()) {
+        setElementSpinner(entry.el, false);
+        if (entry.st && entry.st.status === 'working') entry.st.status = 'error';
       }
     } finally {
-      for (const ve of validEntries) {
-        if (ve.item.isBatch && batchRunning && navGen === navigationGeneration) {
-          batchDone++;
+      // Reset any remaining un-notified entries (e.g. cancelled mid-flight)
+      const leftover = activeStreamRegistry.get(streamId);
+      if (leftover) {
+        for (const entry of leftover.values()) {
+          setElementSpinner(entry.el, false);
+          if (entry.st && entry.st.status === 'working') entry.st.status = 'idle';
+          if (isBatch && batchRunning && navGen === navigationGeneration) {
+            batchDone++;
+          }
+        }
+        activeStreamRegistry.delete(streamId);
+      }
+      activeLiveStreamIds.delete(streamId);
+      if (activeBatchStreamId === streamId) {
+        activeBatchStreamId = '';
+        if (batchRunning && navGen === navigationGeneration) {
+          finishBatchPretranslate();
         }
       }
-      if (batchRunning) updateBatchPill();
       updateUIState();
+      if (liveScrollActive && !batchRunning && navGen === navigationGeneration) {
+        checkLiveScrollPrefetchTrigger();
+      }
     }
+  }
+
+  function enqueuePanel(el, opts = {}) {
+    if (!el || !el.isConnected) return false;
+    const st = ensurePanelIndexed(el);
+    if (!opts.forceRefresh && (st.status === 'queued' || st.status === 'working' || st.status === 'done' || st.status === 'notext')) {
+      return false;
+    }
+    launchHyperStreamForPanelSpecs([{ el, express: !!opts.priority }], {
+      forceRefresh: !!opts.forceRefresh,
+      isBatch: !!opts.isBatch,
+    });
+    return true;
   }
 
   function pumpQueue() {
-    // Super-Batch Adaptive Pipeline:
-    // - Multi-slice Webtoons (e.g. newxtoon5.com 80-120 slices where ~60% of slices are pure art):
-    //   packs 10-12 consecutive slices per worker (3 workers = 30-36 slices downloading & running single-pass OCR concurrently!),
-    //   automatically condensing the 4-5 text-bearing slices into ONE fast LLM call (~8 LLM calls for a 100-slice chapter!).
-    // - Local PC GPU Batch: 2 concurrent workers x 8 slices to saturate RTX 3060 Ti without VRAM queueing.
-    const isMultiSliceWebtoon = lastKnownChapterPanelCount >= 28;
-    let maxWorkers = 3;
-    if (isAIModeActive()) {
-      if (settings.preferLocalPC) {
-        maxWorkers = 2;
-      } else {
-        maxWorkers = batchRunning ? 3 : 2;
+    // Legacy compatibility hook — all work now dispatches directly via non-blocking HyperStream
+  }
+
+  // ======================== ZERO-WAIT NEXT-CHAPTER BACKGROUND PREFETCHER ========================
+
+  function discoverNextChapterUrl() {
+    const selectors = [
+      'a.reader-side-next[href]',
+      'a.reader-end-button[href*="/chapters/"]',
+      'a[aria-label*="다음화"][href]',
+      'a[rel="next"][href]',
+      'a.next_page[href]',
+      'a#next_chapter[href]',
+      'a.btn-next[href]',
+      'a.navi_next[href]',
+      'a[title*="다음화"][href]',
+    ];
+    for (const sel of selectors) {
+      const a = document.querySelector(sel);
+      if (a && a.href && !a.href.startsWith('javascript:')) {
+        try {
+          const u = new URL(a.href, location.href);
+          if (u.origin === location.origin && u.href !== location.href) return u.href;
+        } catch (_) {}
       }
-    } else {
-      maxWorkers = batchRunning ? 4 : 2;
     }
+    // Text fallback for links labeled "다음화" / "다음 화" / "Next" / "Chap sau"
+    const links = document.querySelectorAll('a[href]');
+    for (const a of links) {
+      const txt = (a.dataset.smtOrigText || a.textContent || '').replace(/\s+/g, ' ').trim();
+      if (/^(?:다음\s*화(?:\s*보기)?|next\s*(?:ep|chap(?:ter)?)?|chap\s*sau)$/i.test(txt)) {
+        try {
+          const u = new URL(a.href, location.href);
+          if (u.origin === location.origin && u.href !== location.href) return u.href;
+        } catch (_) {}
+      }
+    }
+    return '';
+  }
 
-    while (activeWorkers < maxWorkers && queue.length > 0) {
-      let maxChunkSize = 1;
-      if (settings.engineMode !== 1) {
-        if (batchRunning) {
-          if (settings.preferLocalPC && isAIModeActive()) {
-            maxChunkSize = isMultiSliceWebtoon ? 8 : 4;
-          } else {
-            maxChunkSize = isMultiSliceWebtoon ? 11 : 5;
+  async function maybePrefetchNextChapter() {
+    if (settings.prefetchNextChapter === false) return;
+    if (nextChapPrefetchInFlight || batchRunning || countPendingStreamItems() > 0) return;
+
+    const nextHref = discoverNextChapterUrl();
+    if (!nextHref || prefetchedChapterUrls.has(nextHref)) return;
+
+    prefetchedChapterUrls.add(nextHref);
+    nextChapPrefetchInFlight = true;
+    try {
+      const resp = await fetch(nextHref, { credentials: 'same-origin' });
+      if (!resp.ok) return;
+      const html = await resp.text();
+      if (!html || html.length < 400) return;
+
+      const doc = new DOMParser().parseFromString(html, 'text/html');
+      const nextUrlObj = new URL(nextHref);
+      const nextCtx = deriveReadingContextForLocation(nextUrlObj, doc);
+
+      const explicitNodes = doc.querySelectorAll(EXPLICIT_READER_PANEL_SELECTOR);
+      const rawImgs = explicitNodes.length >= 2 ? Array.from(explicitNodes) : Array.from(doc.querySelectorAll('img'));
+
+      // Extract first 18 reader panels of the Next Chapter (~5-6 dialogue pages = just 1 background Mega-Batch!)
+      const prefetchItems = [];
+      let pageIdx = 0;
+      for (const img of rawImgs) {
+        let candidate = '';
+        for (const attr of LAZY_ATTRS) {
+          const v = img.getAttribute(attr);
+          if (v && v.trim() && !v.startsWith('data:')) {
+            candidate = v.trim();
+            break;
           }
-        } else if (!firstVisiblePaintedInSession) {
-          maxChunkSize = isMultiSliceWebtoon ? 2 : 1;
+        }
+        if (!candidate) candidate = img.getAttribute('src') || '';
+        if (!candidate || candidate.startsWith('data:') || /\.svg(\?|$)/i.test(candidate)) continue;
+
+        let absUrl = '';
+        try {
+          absUrl = new URL(candidate, nextHref).href;
+        } catch (_) {
+          continue;
+        }
+        if (isExcludedCoverOrAdElement(img, absUrl)) continue;
+
+        if (prefetchItems.length < 18) {
+          prefetchItems.push({
+            pageIndex: pageIdx,
+            pageId: `${nextCtx.chapHash}_${pageIdx}`,
+            imageUrl: absUrl,
+            imageBase64: '',
+            express: false,
+          });
         } else {
-          maxChunkSize = isMultiSliceWebtoon ? 6 : 3;
+          break;
         }
+        pageIdx++;
       }
 
-      const lead = queue.shift();
-      const chunk = [lead];
-      while (
-        chunk.length < maxChunkSize &&
-        queue.length > 0 &&
-        queue[0].chapterId === lead.chapterId &&
-        queue[0].comicId === lead.comicId &&
-        queue[0].navGen === lead.navGen
-      ) {
-        chunk.push(queue.shift());
-      }
+      if (prefetchItems.length === 0) return;
 
-      activeWorkers++;
-      processChunkItems(chunk).finally(() => {
-        activeWorkers--;
-        if (batchRunning && queue.length === 0 && activeWorkers === 0) {
-          finishBatchPretranslate();
-        }
-        pumpQueue();
-        updateUIState();
+      await callNative({
+        action: 'translateChapterStream',
+        streamId: `prefetch_${fnv1aHex(nextHref)}`,
+        silentPrefetch: true,
+        comicId: nextCtx.comicId,
+        comicTitle: nextCtx.comicTitle,
+        chapterId: nextCtx.chapterId,
+        pageLangHint: nextCtx.pageLangHint,
+        pageUrl: nextHref,
+        userAgent: navigator.userAgent,
+        forceRefresh: false,
+        items: prefetchItems,
       });
+    } catch (_) {
+      // Silent background prefetch never interrupts reading
+    } finally {
+      nextChapPrefetchInFlight = false;
     }
   }
 
+  function checkLiveScrollPrefetchTrigger() {
+    if (settings.prefetchNextChapter === false || batchRunning) return;
+    const panels = scanComicPanels(false);
+    if (panels.length < 2) return;
+    let finishedCount = 0;
+    for (const p of panels) {
+      const st = panelState.get(p);
+      if (st && (st.status === 'done' || st.status === 'notext')) finishedCount++;
+    }
+    const docEl = document.documentElement;
+    const scrollProgress = (window.scrollY + (window.innerHeight || 1024)) / Math.max(1, docEl.scrollHeight || 1);
+    if (finishedCount >= Math.ceil(panels.length * 0.65) || scrollProgress >= 0.70) {
+      maybePrefetchNextChapter();
+    }
+  }
+
+  // ======================== PREDICTIVE 28-PAGE DEEP HORIZON LIVE SCROLL ========================
+
   let io = null;
   let mo = null;
+  let liveScrollThrottleTimer = null;
+
+  function pumpLiveScrollHorizon() {
+    if (!liveScrollActive || batchRunning) return;
+    const panels = scanComicPanels(true);
+    if (panels.length === 0) return;
+
+    const vh = window.innerHeight || 1024;
+    // Express band: right on screen + 1.5 screens below -> translates in ~0.8s!
+    const expressTop = -350;
+    const expressBot = vh + 1650;
+    // Deep Predictive Horizon: 24,000px ahead (~24-30 webtoon slices pre-translated before your thumb ever gets there!)
+    const horizonTop = -1200;
+    const horizonBot = vh + 24000;
+
+    const expressSpecs = [];
+    const horizonSpecs = [];
+
+    for (const p of panels) {
+      const st = panelState.get(p);
+      if (!st) continue;
+      const r = p.getBoundingClientRect();
+
+      if (st.status === 'idle') {
+        if (r.bottom >= expressTop && r.top <= expressBot) {
+          expressSpecs.push({ el: p, express: true });
+        } else if (r.bottom >= horizonTop && r.top <= horizonBot) {
+          horizonSpecs.push({ el: p, express: false });
+        }
+      }
+    }
+
+    const combined = expressSpecs.concat(horizonSpecs);
+    if (combined.length > 0) {
+      launchHyperStreamForPanelSpecs(combined, { isBatch: false, forceRefresh: false });
+    } else {
+      checkLiveScrollPrefetchTrigger();
+    }
+  }
+
+  function onWindowScrollForLiveHorizon() {
+    if (!liveScrollActive || batchRunning || liveScrollThrottleTimer) return;
+    liveScrollThrottleTimer = setTimeout(() => {
+      liveScrollThrottleTimer = null;
+      pumpLiveScrollHorizon();
+    }, 160);
+  }
 
   function startLiveScrollObserver() {
     handleChapterOrComicNavigationIfNeeded();
-    const panels = scanComicPanels(false);
+    const panels = scanComicPanels(true);
     if (panels.length === 0) {
       if (isBrowseOnlyPageOnKnownHost()) {
         translatePageComicTitles({ manual: true });
@@ -877,40 +1177,26 @@
       return;
     }
     liveScrollActive = true;
+
+    window.addEventListener('scroll', onWindowScrollForLiveHorizon, { passive: true });
+
     if (!io) {
       io = new IntersectionObserver(
         (entries) => {
           if (!liveScrollActive || batchRunning) return;
-          const visibleTargets = [];
           for (const entry of entries) {
-            if (entry.isIntersecting && isLikelyComicPanel(entry.target, true, entry.target.hasAttribute && entry.target.hasAttribute('data-reader-image'))) {
-              visibleTargets.push(entry.target);
+            if (entry.isIntersecting) {
+              onWindowScrollForLiveHorizon();
+              break;
             }
-          }
-          if (visibleTargets.length > 0) {
-            scanComicPanels(false);
-            for (const target of visibleTargets) {
-              enqueuePanel(target, { priority: false, deferPump: true });
-            }
-            pumpQueue();
           }
         },
-        { root: null, rootMargin: '1000px 0px 3600px 0px', threshold: 0.01 }
+        { root: null, rootMargin: '1500px 0px 18000px 0px', threshold: 0.01 }
       );
     }
 
     for (const p of panels) io.observe(p);
-
-    if (!batchRunning) {
-      const vh = window.innerHeight || 1024;
-      for (const p of panels) {
-        const r = p.getBoundingClientRect();
-        if (r.bottom >= -200 && r.top <= vh + 1100) {
-          enqueuePanel(p, { priority: true, deferPump: true });
-        }
-      }
-      pumpQueue();
-    }
+    pumpLiveScrollHorizon();
 
     if (!mo) {
       mo = new MutationObserver((mutations) => {
@@ -929,7 +1215,7 @@
             }
           }
         }
-        if (addedAny) scanComicPanels(false);
+        if (addedAny) onWindowScrollForLiveHorizon();
       });
       mo.observe(document.documentElement, { childList: true, subtree: true });
     }
@@ -938,6 +1224,11 @@
 
   function stopLiveScrollObserver() {
     liveScrollActive = false;
+    window.removeEventListener('scroll', onWindowScrollForLiveHorizon);
+    if (liveScrollThrottleTimer) {
+      clearTimeout(liveScrollThrottleTimer);
+      liveScrollThrottleTimer = null;
+    }
     if (io) {
       io.disconnect();
       io = null;
@@ -946,12 +1237,8 @@
       mo.disconnect();
       mo = null;
     }
-    for (let i = queue.length - 1; i >= 0; i--) {
-      if (!queue[i].isBatch) {
-        const st = panelState.get(queue[i].el);
-        if (st && st.status === 'queued') st.status = 'idle';
-        queue.splice(i, 1);
-      }
+    for (const sid of Array.from(activeLiveStreamIds)) {
+      cancelNativeStreamById(sid);
     }
     updateUIState();
   }
@@ -961,12 +1248,8 @@
     if (batchRunning) {
       batchCancelRequested = true;
       batchRunning = false;
-      for (let i = queue.length - 1; i >= 0; i--) {
-        if (queue[i].isBatch) {
-          const st = panelState.get(queue[i].el);
-          if (st && st.status === 'queued') st.status = 'idle';
-          queue.splice(i, 1);
-        }
+      if (activeBatchStreamId) {
+        cancelNativeStreamById(activeBatchStreamId);
       }
       showToast('⏹️ Đã dừng dịch sẵn cả chap.', 2200);
       updateBatchPill();
@@ -983,33 +1266,52 @@
       return;
     }
 
-    batchCancelRequested = false;
-    batchRunning = true;
-    batchTotal = 0;
-    batchDone = 0;
+    // Cancel any partial live-scroll streams so Whole-Chapter HyperStream packs all remaining slices cleanly
+    for (const sid of Array.from(activeLiveStreamIds)) {
+      cancelNativeStreamById(sid);
+    }
 
-    for (const p of panels) {
+    const vh = window.innerHeight || 1024;
+    let firstVisIdx = 0;
+    for (let i = 0; i < panels.length; i++) {
+      const r = panels[i].getBoundingClientRect();
+      if (r.bottom >= 0) {
+        firstVisIdx = i;
+        break;
+      }
+    }
+
+    // Order starting from the user's current viewport slice downward, then wrap around to any skipped top slices!
+    const orderedPanels = panels.slice(firstVisIdx).concat(panels.slice(0, firstVisIdx));
+    const specsToStream = [];
+    for (const p of orderedPanels) {
       const st = panelState.get(p);
       if (st && (st.status === 'done' || st.status === 'notext')) {
         continue;
       }
-      if (enqueuePanel(p, { isBatch: true, deferPump: true })) {
-        batchTotal++;
-      }
+      const r = p.getBoundingClientRect();
+      const isExpress = specsToStream.length < 3 && r.bottom >= -200 && r.top <= vh + 1500;
+      specsToStream.push({ el: p, express: isExpress });
     }
 
-    if (batchTotal === 0) {
+    if (specsToStream.length === 0) {
       batchRunning = false;
-      showToast('✅ Tất cả ' + panels.length + ' ảnh của chap này đã được dịch sẵn!', 2800);
+      showToast('✅ Tất cả ' + panels.length + ' ảnh của chap này đã được dịch sẵn!', 2600);
       updateBatchPill();
       updateUIState();
+      maybePrefetchNextChapter();
       return;
     }
 
+    batchCancelRequested = false;
+    batchRunning = true;
+    batchTotal = specsToStream.length;
+    batchDone = 0;
     menuOpen = false;
     updateBatchPill();
     updateUIState();
-    pumpQueue();
+
+    launchHyperStreamForPanelSpecs(specsToStream, { isBatch: true, forceRefresh: false });
   }
 
   function finishBatchPretranslate() {
@@ -1018,6 +1320,7 @@
     batchRunning = false;
     updateBatchPill(true, doneCount);
     updateUIState();
+    maybePrefetchNextChapter();
   }
 
   function onDocumentClickCapture(e) {
@@ -1521,31 +1824,56 @@
     }
 
     let translatedAny = 0;
-    const CHUNK = 26;
-    try {
-      for (let i = 0; i < uniqueStrings.length; i += CHUNK) {
-        const slice = uniqueStrings.slice(i, i + CHUNK);
-        const res = await callNative({
-          action: 'translateTexts',
-          texts: slice,
-        });
-        if (res && res.ok && Array.isArray(res.translations)) {
-          for (let k = 0; k < slice.length; k++) {
-            const srcStr = slice[k];
-            const viStr = typeof res.translations[k] === 'string' ? res.translations[k].trim() : '';
-            if (viStr && viStr !== srcStr) {
-              titleTranslationCache.set(srcStr, viStr);
-              const targets = targetsByString.get(srcStr) || [];
-              for (const t of targets) {
-                applyTranslatedTextToLeafElement(t.el, viStr, t.isCardTitle);
-                translatedAny++;
-              }
+    // Express first 10 visible titles (~0.5s instant paint!) + parallel waves of 24 for all remaining cards on page!
+    const chunks = [];
+    if (uniqueStrings.length <= 14) {
+      chunks.push(uniqueStrings);
+    } else {
+      chunks.push(uniqueStrings.slice(0, 10));
+      for (let i = 10; i < uniqueStrings.length; i += 24) {
+        chunks.push(uniqueStrings.slice(i, i + 24));
+      }
+    }
+
+    const runTitleChunk = async (slice) => {
+      const res = await callNative({
+        action: 'translateTexts',
+        texts: slice,
+      });
+      if (res && res.ok && Array.isArray(res.translations)) {
+        for (let k = 0; k < slice.length; k++) {
+          const srcStr = slice[k];
+          const viStr = typeof res.translations[k] === 'string' ? res.translations[k].trim() : '';
+          if (viStr && viStr !== srcStr) {
+            titleTranslationCache.set(srcStr, viStr);
+            const targets = targetsByString.get(srcStr) || [];
+            for (const t of targets) {
+              applyTranslatedTextToLeafElement(t.el, viStr, t.isCardTitle);
+              translatedAny++;
             }
           }
-          persistTitleCache();
-          updateUIState();
         }
+        persistTitleCache();
+        updateUIState();
       }
+    };
+
+    try {
+      // Fire Express viewport titles AND background chunks concurrently (up to 4 parallel workers)
+      const CONCURRENCY = settings.preferLocalPC && isAIModeActive() ? 2 : 4;
+      let cursor = 0;
+      const workers = [];
+      for (let w = 0; w < Math.min(CONCURRENCY, chunks.length); w++) {
+        workers.push(
+          (async () => {
+            while (cursor < chunks.length) {
+              const idx = cursor++;
+              await runTitleChunk(chunks[idx]);
+            }
+          })()
+        );
+      }
+      await Promise.all(workers);
       if (manual) {
         showToast(
           translatedAny > 0
@@ -1899,7 +2227,7 @@
       <span class="m-sub" id="lblLive">TẮT</span>
     </button>
     <button class="m-btn" id="btnBatch">
-      <span id="lblBatchTitle">📥 Dịch sẵn cả chap (Turbo x10)</span>
+      <span id="lblBatchTitle">📥 Dịch sẵn cả chap (Hyper x100)</span>
       <span class="m-sub" id="lblBatchSub">Siêu tốc</span>
     </button>
     <button class="m-btn" id="btnTranslateTitles">
@@ -2042,9 +2370,9 @@
       <div class="field">
         <label>Chế độ Nhận diện (OCR) & Dịch</label>
         <select id="selEngine">
-          <option value="0">⚡ Hybrid Turbo: Chip Apple OCR + AI (Gộp 5 ảnh/lần gọi - Nhanh x5)</option>
+          <option value="0">⚡ HyperTurbo x100: Chip Apple OCR 6 nhân + AI Lô Lớn Song Song</option>
           <option value="1">👁️ AI Vision 100% (Grok / Gemini Vision - Chuyên chữ dọc Manga)</option>
-          <option value="2">🆓 Miễn phí 100% (Chip Apple OCR + Google Dịch 3 server)</option>
+          <option value="2">🆓 Miễn phí Siêu Tốc (Chip Apple OCR + Đua 3 Server Google)</option>
         </select>
       </div>
 
@@ -2122,6 +2450,11 @@
       <div class="switch-row">
         <span style="font-size:13.2px;font-weight:600;color:#A7F3D0;">📖 Tự dịch tên truyện, thể loại & mô tả khi chọn truyện</span>
         <input type="checkbox" id="chkAutoTitles" checked style="width:20px;height:20px;" />
+      </div>
+
+      <div class="switch-row">
+        <span style="font-size:13.2px;font-weight:600;color:#93C5FD;">🚀 Dịch ngầm đón đầu sẵn Chap tiếp theo (0 giây chờ)</span>
+        <input type="checkbox" id="chkPrefetchNext" checked style="width:20px;height:20px;" />
       </div>
 
       <div class="field" style="margin-top:8px;">
@@ -2322,7 +2655,7 @@
     pillEl.classList.add('show');
     const pct = batchTotal > 0 ? Math.min(100, Math.round((batchDone / batchTotal) * 100)) : 0;
     bar.style.width = pct + '%';
-    txt.textContent = `⚡ Turbo đang dịch: ${batchDone}/${batchTotal} ảnh (Chạm để dừng)`;
+    txt.textContent = `⚡ HyperTurbo: ${batchDone}/${batchTotal} ảnh (Chạm để dừng)`;
   }
 
   pillEl.addEventListener('click', () => {
@@ -2350,7 +2683,7 @@
   }
 
   function updateUIState() {
-    const pendingCount = activeWorkers + queue.length;
+    const pendingCount = countPendingStreamItems();
     const badge = $('fabBadge');
     if (pendingCount > 0) {
       badge.textContent = String(pendingCount);
@@ -2378,7 +2711,7 @@
     $('lblLive').textContent = liveScrollActive ? 'ĐANG BẬT' : 'TẮT';
 
     $('btnBatch').classList.toggle('active-orange', batchRunning);
-    $('lblBatchTitle').textContent = batchRunning ? '⏹️ Dừng dịch sẵn chap' : '📥 Dịch sẵn cả chap (Turbo x10)';
+    $('lblBatchTitle').textContent = batchRunning ? '⏹️ Dừng dịch sẵn chap' : '📥 Dịch sẵn cả chap (Hyper x100)';
     $('lblBatchSub').textContent = batchRunning ? `${batchDone}/${batchTotal}` : 'Siêu tốc';
 
     const titleCount = translatedTitleElements.size;
@@ -2506,6 +2839,8 @@
     menuOpen = false;
     handleChapterOrComicNavigationIfNeeded();
     const ctx = getActiveReadingContext();
+    batchRunning = false;
+    cancelAllActiveNativeStreams();
     queue.length = 0;
     try {
       await callNative({
@@ -2518,17 +2853,19 @@
 
     resetAllPanelsToOriginalForRetranslate();
     const vh = window.innerHeight || 1024;
-    const panels = scanComicPanels(false);
-    let count = 0;
+    const panels = scanComicPanels(true);
+    const specs = [];
     for (const p of panels) {
       const r = p.getBoundingClientRect();
-      if (r.bottom >= -400 && r.top <= vh + 1400) {
-        if (enqueuePanel(p, { forceRefresh: true, priority: true, deferPump: true })) count++;
+      if (r.bottom >= -400 && r.top <= vh + 4500) {
+        specs.push({ el: p, express: r.bottom >= -200 && r.top <= vh + 1400 });
       }
     }
-    pumpQueue();
+    if (specs.length > 0) {
+      launchHyperStreamForPanelSpecs(specs, { forceRefresh: true, isBatch: false });
+    }
     if (liveScrollActive) startLiveScrollObserver();
-    showToast(`🔄 Đang dịch lại ${count || 'các'} trang theo lô Turbo!`);
+    showToast(`🔄 Đang dịch lại ${specs.length || 'các'} trang bằng luồng HyperTurbo!`);
     updateUIState();
   });
 
@@ -2784,6 +3121,7 @@
   $('btnClearCache').addEventListener('click', async () => {
     await callNative({ action: 'clearCache' });
     titleTranslationCache.clear();
+    prefetchedChapterUrls.clear();
     try {
       localStorage.removeItem(TITLE_CACHE_STORAGE_KEY);
     } catch (_) {}
@@ -2897,6 +3235,7 @@
     $('chkSkipSFX').checked = !!settings.skipOutsideBubbleSFX;
     $('chkAutoScroll').checked = !!settings.autoTranslateOnScroll;
     $('chkAutoTitles').checked = settings.autoTranslateTitles !== false;
+    $('chkPrefetchNext').checked = settings.prefetchNextChapter !== false;
     $('chkAutoLearnCtx').checked = settings.autoLearnStoryContext !== false;
   }
 
@@ -2947,6 +3286,7 @@
       skipOutsideBubbleSFX: $('chkSkipSFX').checked,
       autoTranslateOnScroll: $('chkAutoScroll').checked,
       autoTranslateTitles: $('chkAutoTitles').checked,
+      prefetchNextChapter: $('chkPrefetchNext').checked,
       autoLearnStoryContext: $('chkAutoLearnCtx').checked,
     };
   }

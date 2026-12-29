@@ -18,6 +18,8 @@ static const char kSMTAttachedControllerKey = 0;
 @implementation SMTBridgeHandler {
     NSString *_cachedScriptSource;
     NSString *_earlyCSSPolyfillSource;
+    NSArray<NSHTTPCookie *> *_cachedCookies;
+    NSTimeInterval _cachedCookiesAt;
 }
 
 + (instancetype)shared {
@@ -237,7 +239,23 @@ static const char kSMTAttachedControllerKey = 0;
     }
 
     if ([action isEqualToString:@"clearCache"]) {
+        [[SMTImageProcessor shared] cancelAllStreams];
         [[SMTImageCache shared] clearCache];
+        [[SMTOCRCache shared] clearCache];
+        [[SMTTranslatorService shared] clearMemoryCaches];
+        _cachedCookies = nil;
+        _cachedCookiesAt = 0;
+        replyHandler(@{@"ok": @YES}, nil);
+        return;
+    }
+
+    if ([action isEqualToString:@"cancelChapterStream"]) {
+        NSString *sid = [body[@"streamId"] isKindOfClass:[NSString class]] ? body[@"streamId"] : nil;
+        if (sid.length > 0) {
+            [[SMTImageProcessor shared] cancelStreamWithId:sid];
+        } else {
+            [[SMTImageProcessor shared] cancelAllStreams];
+        }
         replyHandler(@{@"ok": @YES}, nil);
         return;
     }
@@ -388,11 +406,76 @@ static const char kSMTAttachedControllerKey = 0;
         return;
     }
 
-    if ([action isEqualToString:@"translateImageBatch"]) {
+    if ([action isEqualToString:@"translateChapterStream"]) {
         WKWebView *wv = message.webView;
-        if (wv) {
+        __weak WKWebView *weakWV = wv;
+        NSString *streamId = [body[@"streamId"] isKindOfClass:[NSString class]] ? body[@"streamId"] : @"";
+        BOOL silentPrefetch = [body[@"silentPrefetch"] boolValue];
+
+        void (^startStreamWithCookies)(NSArray<NSHTTPCookie *> * _Nullable) = ^(NSArray<NSHTTPCookie *> * _Nullable cookies) {
+            [[SMTImageProcessor shared] processChapterHyperStreamWithParams:body
+                                                                    cookies:cookies
+                                                                onItemReady:^(NSDictionary *itemResult) {
+                if (silentPrefetch || !itemResult) return;
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    WKWebView *strongWV = weakWV;
+                    if (!strongWV) return;
+                    NSDictionary *evt = @{
+                        @"streamId": streamId,
+                        @"item": itemResult
+                    };
+                    NSData *jData = [NSJSONSerialization dataWithJSONObject:evt options:0 error:nil];
+                    if (!jData) return;
+                    NSString *jStr = [[NSString alloc] initWithData:jData encoding:NSUTF8StringEncoding];
+                    if (jStr.length == 0) return;
+                    jStr = [[jStr stringByReplacingOccurrencesOfString:@"\u2028" withString:@"\\u2028"]
+                                  stringByReplacingOccurrencesOfString:@"\u2029" withString:@"\\u2029"];
+                    NSString *jsCall = [NSString stringWithFormat:@"window.__SMT_ON_STREAM_ITEM__&&window.__SMT_ON_STREAM_ITEM__(%@);", jStr];
+                    [strongWV evaluateJavaScript:jsCall
+                                         inFrame:nil
+                                  inContentWorld:[WKContentWorld defaultClientWorld]
+                               completionHandler:nil];
+                });
+            }
+                                                                 completion:^(NSDictionary *summary) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    replyHandler(summary ?: @{@"ok": @YES, @"streamed": @YES}, nil);
+                });
+            }];
+        };
+
+        NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+        if (_cachedCookies && (now - _cachedCookiesAt) < 25.0) {
+            startStreamWithCookies(_cachedCookies);
+        } else if (wv) {
             WKHTTPCookieStore *cookieStore = wv.configuration.websiteDataStore.httpCookieStore;
             [cookieStore getAllCookies:^(NSArray<NSHTTPCookie *> * _Nonnull cookies) {
+                self->_cachedCookies = [cookies copy];
+                self->_cachedCookiesAt = [[NSDate date] timeIntervalSince1970];
+                startStreamWithCookies(cookies);
+            }];
+        } else {
+            startStreamWithCookies(nil);
+        }
+        return;
+    }
+
+    if ([action isEqualToString:@"translateImageBatch"]) {
+        WKWebView *wv = message.webView;
+        NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+        if (_cachedCookies && (now - _cachedCookiesAt) < 25.0) {
+            [[SMTImageProcessor shared] processMangaImageBatchWithParams:body
+                                                                 cookies:_cachedCookies
+                                                              completion:^(NSDictionary *result) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    replyHandler(result ?: @{@"ok": @NO}, nil);
+                });
+            }];
+        } else if (wv) {
+            WKHTTPCookieStore *cookieStore = wv.configuration.websiteDataStore.httpCookieStore;
+            [cookieStore getAllCookies:^(NSArray<NSHTTPCookie *> * _Nonnull cookies) {
+                self->_cachedCookies = [cookies copy];
+                self->_cachedCookiesAt = [[NSDate date] timeIntervalSince1970];
                 [[SMTImageProcessor shared] processMangaImageBatchWithParams:body
                                                                      cookies:cookies
                                                                   completion:^(NSDictionary *result) {
@@ -415,9 +498,20 @@ static const char kSMTAttachedControllerKey = 0;
 
     if ([action isEqualToString:@"translateImage"]) {
         WKWebView *wv = message.webView;
-        if (wv) {
+        NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+        if (_cachedCookies && (now - _cachedCookiesAt) < 25.0) {
+            [[SMTImageProcessor shared] processMangaImageWithParams:body
+                                                            cookies:_cachedCookies
+                                                         completion:^(NSDictionary *result) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    replyHandler(result ?: @{@"ok": @NO}, nil);
+                });
+            }];
+        } else if (wv) {
             WKHTTPCookieStore *cookieStore = wv.configuration.websiteDataStore.httpCookieStore;
             [cookieStore getAllCookies:^(NSArray<NSHTTPCookie *> * _Nonnull cookies) {
+                self->_cachedCookies = [cookies copy];
+                self->_cachedCookiesAt = [[NSDate date] timeIntervalSince1970];
                 [[SMTImageProcessor shared] processMangaImageWithParams:body
                                                                 cookies:cookies
                                                              completion:^(NSDictionary *result) {

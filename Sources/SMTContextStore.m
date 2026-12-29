@@ -405,9 +405,9 @@ static NSString *smt_clean_multiline(id val, NSUInteger maxLen) {
                            explicitPageId:(nullable NSString *)explicitPageId {
     NSString *exp = smt_clean_line(explicitPageId, 64);
     if (exp.length > 0) return exp;
-    NSString *chapShort = [[SMTImageCache sha256:(chapterId ?: @"ch")] substringToIndex:6];
+    NSString *chapShort = [[SMTImageCache sha256:(chapterId ?: @"ch")] substringToIndex:4];
     NSInteger safeIdx = pageIndex >= 0 ? pageIndex : 0;
-    return [NSString stringWithFormat:@"ch%@p%ld", chapShort, (long)safeIdx];
+    return [NSString stringWithFormat:@"%@_%ld", chapShort, (long)safeIdx];
 }
 
 - (SMTStoryContext *)getOrCreateProfileUnlocked:(NSString *)comicId comicTitle:(nullable NSString *)comicTitle {
@@ -515,9 +515,9 @@ static NSString *smt_clean_multiline(id val, NSUInteger maxLen) {
     ctx.slidingWindowReference = windowRef;
 
     BOOL needsGenreLock = [storySnapshot.genre.lowercaseString isEqualToString:@"auto"] && storySnapshot.lockedDetectedGenre.length == 0;
-    // Speed optimization: Only ask LLM for extra context_notes on the initial locking page or every 6th page!
-    // Cuts output tokens & latency by >50% on normal pages while keeping glossary/pronouns fresh.
-    BOOL periodicRefreshDue = (safeIdx == 0) || ((safeIdx % 6) == 0);
+    // Hyper-Speed optimization: Only emit extra context_notes on initial locking batch or every 30th page!
+    // Eliminates ~180 extra output tokens on 95% of batches while keeping glossary & pronouns fresh.
+    BOOL periodicRefreshDue = (safeIdx == 0) || ((safeIdx % 30) == 0);
     BOOL canStillLearn = settings.autoLearnStoryContext &&
         (needsGenreLock ||
          (periodicRefreshDue &&

@@ -21,6 +21,16 @@ static NSString * const kSMTDefaultLocalPCBase    = @"http://192.168.1.100:11434
     return self;
 }
 
+- (id)copyWithZone:(nullable NSZone *)zone {
+    SMTTextBlock *c = [[SMTTextBlock allocWithZone:zone] init];
+    c.bubbleId = self.bubbleId ?: @"";
+    c.unionRect = self.unionRect;
+    c.lineRects = self.lineRects ? [self.lineRects mutableCopy] : [NSMutableArray array];
+    c.sourceText = self.sourceText ?: @"";
+    c.translatedText = self.translatedText ?: @"";
+    return c;
+}
+
 @end
 
 static NSString * const kSMTPrefsSuiteKey = @"com.sneaky29.safarimangatranslator.prefs";
@@ -85,6 +95,7 @@ static NSString * const kSMTPrefsSuiteKey = @"com.sneaky29.safarimangatranslator
         _skipOutsideBubbleSFX = NO;
         _autoLearnStoryContext = YES;
         _autoTranslateTitles = YES;
+        _prefetchNextChapter = YES;
 
         _defaults = useStorage ? [NSUserDefaults standardUserDefaults] : nil;
         NSDictionary *saved = _defaults ? [_defaults dictionaryForKey:kSMTPrefsSuiteKey] : nil;
@@ -324,6 +335,9 @@ static NSString *smt_normalize_multi_key_string(id val) {
     if (dict[@"autoTranslateTitles"] != nil) {
         _autoTranslateTitles = [dict[@"autoTranslateTitles"] boolValue];
     }
+    if (dict[@"prefetchNextChapter"] != nil) {
+        _prefetchNextChapter = [dict[@"prefetchNextChapter"] boolValue];
+    }
 
     if (persist && _defaults) {
         [_defaults setObject:[self toDictionaryUnlocked] forKey:kSMTPrefsSuiteKey];
@@ -521,7 +535,8 @@ static NSString *smt_normalize_multi_key_string(id val) {
         @"autoTranslateOnScroll": @(_autoTranslateOnScroll),
         @"skipOutsideBubbleSFX": @(_skipOutsideBubbleSFX),
         @"autoLearnStoryContext": @(_autoLearnStoryContext),
-        @"autoTranslateTitles": @(_autoTranslateTitles)
+        @"autoTranslateTitles": @(_autoTranslateTitles),
+        @"prefetchNextChapter": @(_prefetchNextChapter)
     };
 }
 
@@ -537,6 +552,9 @@ static NSString *smt_normalize_multi_key_string(id val) {
     NSCache<NSString *, NSString *> *_memCache;
     NSString *_diskDir;
     dispatch_queue_t _ioQueue;
+    NSLock *_keySetLock;
+    NSMutableSet<NSString *> *_knownDiskKeys;
+    NSUInteger _writesSincePrune;
 }
 
 + (instancetype)shared {
@@ -552,13 +570,23 @@ static NSString *smt_normalize_multi_key_string(id val) {
     self = [super init];
     if (self) {
         _memCache = [[NSCache alloc] init];
-        _memCache.countLimit = 50;
+        _memCache.countLimit = 180;
         _ioQueue = dispatch_queue_create("com.sneaky29.smt.cache", DISPATCH_QUEUE_SERIAL);
+        _keySetLock = [[NSLock alloc] init];
+        _knownDiskKeys = [NSMutableSet setWithCapacity:256];
+        _writesSincePrune = 0;
         _diskDir = [NSTemporaryDirectory() stringByAppendingPathComponent:@"SMTTranslatedPanelsV6"];
-        [[NSFileManager defaultManager] createDirectoryAtPath:_diskDir
-                                  withIntermediateDirectories:YES
-                                                   attributes:nil
-                                                        error:nil];
+        NSFileManager *fm = [NSFileManager defaultManager];
+        [fm createDirectoryAtPath:_diskDir
+      withIntermediateDirectories:YES
+                       attributes:nil
+                            error:nil];
+        NSArray<NSString *> *existing = [fm contentsOfDirectoryAtPath:_diskDir error:nil];
+        for (NSString *fn in existing) {
+            if ([fn hasSuffix:@".txt"] && fn.length > 4) {
+                [_knownDiskKeys addObject:[fn substringToIndex:fn.length - 4]];
+            }
+        }
     }
     return self;
 }
@@ -609,13 +637,14 @@ static NSString *smt_normalize_multi_key_string(id val) {
     NSString *mem = [_memCache objectForKey:cacheKey];
     if (mem) return mem;
 
-    __block NSString *diskStr = nil;
-    dispatch_sync(_ioQueue, ^{
-        NSString *path = [self->_diskDir stringByAppendingPathComponent:[cacheKey stringByAppendingString:@".txt"]];
-        if ([[NSFileManager defaultManager] fileExistsAtPath:path]) {
-            diskStr = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
-        }
-    });
+    // O(1) RAM miss check: avoids 100% of serial _ioQueue & filesystem stat() syscalls on uncached chapters!
+    [_keySetLock lock];
+    BOOL onDisk = [_knownDiskKeys containsObject:cacheKey];
+    [_keySetLock unlock];
+    if (!onDisk) return nil;
+
+    NSString *path = [_diskDir stringByAppendingPathComponent:[cacheKey stringByAppendingString:@".txt"]];
+    NSString *diskStr = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
     if (diskStr.length > 0) {
         [_memCache setObject:diskStr forKey:cacheKey];
     }
@@ -625,6 +654,13 @@ static NSString *smt_normalize_multi_key_string(id val) {
 - (void)storeDataURL:(NSString *)dataURL forKey:(NSString *)cacheKey {
     if (cacheKey.length == 0 || dataURL.length == 0) return;
     [_memCache setObject:dataURL forKey:cacheKey];
+    [_keySetLock lock];
+    [_knownDiskKeys addObject:cacheKey];
+    _writesSincePrune++;
+    BOOL shouldPrune = (_writesSincePrune >= 64 && _knownDiskKeys.count > 920);
+    if (shouldPrune) _writesSincePrune = 0;
+    [_keySetLock unlock];
+
     NSString *dir = _diskDir;
     dispatch_async(_ioQueue, ^{
         NSFileManager *fm = [NSFileManager defaultManager];
@@ -632,20 +668,30 @@ static NSString *smt_normalize_multi_key_string(id val) {
         NSString *path = [dir stringByAppendingPathComponent:[cacheKey stringByAppendingString:@".txt"]];
         [dataURL writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
 
-        NSArray<NSURL *> *files = [fm contentsOfDirectoryAtURL:[NSURL fileURLWithPath:dir]
-                                    includingPropertiesForKeys:@[NSURLContentModificationDateKey]
-                                                       options:NSDirectoryEnumerationSkipsHiddenFiles
-                                                         error:nil];
-        if (files.count > 260) {
-            NSArray<NSURL *> *sorted = [files sortedArrayUsingComparator:^NSComparisonResult(NSURL *a, NSURL *b) {
-                NSDate *da = nil, *db = nil;
-                [a getResourceValue:&da forKey:NSURLContentModificationDateKey error:nil];
-                [b getResourceValue:&db forKey:NSURLContentModificationDateKey error:nil];
-                return [da ?: [NSDate distantPast] compare:db ?: [NSDate distantPast]];
-            }];
-            NSUInteger toDelete = sorted.count - 200;
-            for (NSUInteger i = 0; i < toDelete; i++) {
-                [fm removeItemAtURL:sorted[i] error:nil];
+        if (shouldPrune) {
+            NSArray<NSURL *> *files = [fm contentsOfDirectoryAtURL:[NSURL fileURLWithPath:dir]
+                                        includingPropertiesForKeys:@[NSURLContentModificationDateKey]
+                                                           options:NSDirectoryEnumerationSkipsHiddenFiles
+                                                             error:nil];
+            if (files.count > 900) {
+                NSArray<NSURL *> *sorted = [files sortedArrayUsingComparator:^NSComparisonResult(NSURL *a, NSURL *b) {
+                    NSDate *da = nil, *db = nil;
+                    [a getResourceValue:&da forKey:NSURLContentModificationDateKey error:nil];
+                    [b getResourceValue:&db forKey:NSURLContentModificationDateKey error:nil];
+                    return [da ?: [NSDate distantPast] compare:db ?: [NSDate distantPast]];
+                }];
+                NSUInteger toDelete = sorted.count - 720;
+                NSMutableArray<NSString *> *evictedKeys = [NSMutableArray arrayWithCapacity:toDelete];
+                for (NSUInteger i = 0; i < toDelete; i++) {
+                    NSString *lastComp = sorted[i].lastPathComponent;
+                    if ([lastComp hasSuffix:@".txt"] && lastComp.length > 4) {
+                        [evictedKeys addObject:[lastComp substringToIndex:lastComp.length - 4]];
+                    }
+                    [fm removeItemAtURL:sorted[i] error:nil];
+                }
+                [self->_keySetLock lock];
+                for (NSString *ek in evictedKeys) [self->_knownDiskKeys removeObject:ek];
+                [self->_keySetLock unlock];
             }
         }
     });
@@ -653,6 +699,12 @@ static NSString *smt_normalize_multi_key_string(id val) {
 
 - (void)clearCache {
     [_memCache removeAllObjects];
+    [_keySetLock lock];
+    [_knownDiskKeys removeAllObjects];
+    _writesSincePrune = 0;
+    [_keySetLock unlock];
+    [[SMTOCRCache shared] clearCache];
+
     NSString *dir = _diskDir;
     dispatch_async(_ioQueue, ^{
         NSFileManager *fm = [NSFileManager defaultManager];
@@ -662,12 +714,146 @@ static NSString *smt_normalize_multi_key_string(id val) {
 }
 
 - (NSUInteger)diskCacheCount {
-    __block NSUInteger count = 0;
-    dispatch_sync(_ioQueue, ^{
-        NSArray *items = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:self->_diskDir error:nil];
-        count = items.count;
-    });
+    [_keySetLock lock];
+    NSUInteger count = _knownDiskKeys.count;
+    [_keySetLock unlock];
     return count;
+}
+
+@end
+
+@implementation SMTOCRCache {
+    NSLock *_lock;
+    NSMutableSet<NSString *> *_noTextKeys;
+    NSMutableDictionary<NSString *, NSArray<SMTTextBlock *> *> *_memBlocks;
+    NSMutableArray<NSString *> *_memLRU;
+    NSString *_noTextFilePath;
+    dispatch_queue_t _persistQueue;
+    NSUInteger _pendingNoTextSaves;
+}
+
++ (instancetype)shared {
+    static SMTOCRCache *instance = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        instance = [[SMTOCRCache alloc] init];
+    });
+    return instance;
+}
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _lock = [[NSLock alloc] init];
+        _noTextKeys = [NSMutableSet setWithCapacity:1024];
+        _memBlocks = [NSMutableDictionary dictionaryWithCapacity:256];
+        _memLRU = [NSMutableArray arrayWithCapacity:256];
+        _persistQueue = dispatch_queue_create("com.sneaky29.smt.ocrcache", DISPATCH_QUEUE_SERIAL);
+        _pendingNoTextSaves = 0;
+
+        NSString *dir = [NSTemporaryDirectory() stringByAppendingPathComponent:@"SMTOCRMetaV1"];
+        [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+        _noTextFilePath = [dir stringByAppendingPathComponent:@"notext_keys.txt"];
+        NSString *saved = [NSString stringWithContentsOfFile:_noTextFilePath encoding:NSUTF8StringEncoding error:nil];
+        if (saved.length > 0) {
+            for (NSString *line in [saved componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]]) {
+                if (line.length > 0) [_noTextKeys addObject:line];
+            }
+        }
+    }
+    return self;
+}
+
++ (NSString *)ocrKeyForImageID:(NSString *)imageID effectiveLanguage:(nullable NSString *)langCode {
+    NSString *raw = [NSString stringWithFormat:@"ocr1|%@|%@", langCode ?: @"auto", imageID ?: @""];
+    return [[SMTImageCache sha256:raw] substringToIndex:24];
+}
+
+- (SMTOCRCacheHitType)lookupBlocksForKey:(NSString *)ocrKey
+                               outBlocks:(NSArray<SMTTextBlock *> * _Nullable * _Nullable)outBlocks {
+    if (ocrKey.length == 0) return SMTOCRCacheHitTypeMiss;
+    [_lock lock];
+    if ([_noTextKeys containsObject:ocrKey]) {
+        [_lock unlock];
+        if (outBlocks) *outBlocks = @[];
+        return SMTOCRCacheHitTypeNoText;
+    }
+    NSArray<SMTTextBlock *> *tpl = _memBlocks[ocrKey];
+    if (tpl) {
+        NSMutableArray<SMTTextBlock *> *deepCopy = [NSMutableArray arrayWithCapacity:tpl.count];
+        for (SMTTextBlock *b in tpl) {
+            [deepCopy addObject:[b copy]];
+        }
+        [_lock unlock];
+        if (outBlocks) *outBlocks = deepCopy;
+        return SMTOCRCacheHitTypeBlocks;
+    }
+    [_lock unlock];
+    return SMTOCRCacheHitTypeMiss;
+}
+
+- (void)storeNoTextForKey:(NSString *)ocrKey {
+    if (ocrKey.length == 0) return;
+    NSArray<NSString *> *snapshotToSave = nil;
+    [_lock lock];
+    if (![_noTextKeys containsObject:ocrKey]) {
+        if (_noTextKeys.count > 6000) {
+            [_noTextKeys removeAllObjects];
+        }
+        [_noTextKeys addObject:ocrKey];
+        _pendingNoTextSaves++;
+        if (_pendingNoTextSaves >= 16) {
+            _pendingNoTextSaves = 0;
+            snapshotToSave = [_noTextKeys allObjects];
+        }
+    }
+    [_lock unlock];
+
+    if (snapshotToSave) {
+        NSString *path = _noTextFilePath;
+        dispatch_async(_persistQueue, ^{
+            [[snapshotToSave componentsJoinedByString:@"\n"] writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        });
+    }
+}
+
+- (void)storeBlocks:(NSArray<SMTTextBlock *> *)blocks forKey:(NSString *)ocrKey {
+    if (ocrKey.length == 0) return;
+    if (blocks.count == 0) {
+        [self storeNoTextForKey:ocrKey];
+        return;
+    }
+    NSMutableArray<SMTTextBlock *> *cleanTpl = [NSMutableArray arrayWithCapacity:blocks.count];
+    for (SMTTextBlock *b in blocks) {
+        SMTTextBlock *cp = [b copy];
+        cp.bubbleId = @"";
+        cp.translatedText = @"";
+        [cleanTpl addObject:cp];
+    }
+    [_lock lock];
+    if (!_memBlocks[ocrKey]) {
+        [_memLRU addObject:ocrKey];
+        while (_memLRU.count > 360) {
+            NSString *evict = _memLRU.firstObject;
+            [_memLRU removeObjectAtIndex:0];
+            if (evict) [_memBlocks removeObjectForKey:evict];
+        }
+    }
+    _memBlocks[ocrKey] = cleanTpl;
+    [_lock unlock];
+}
+
+- (void)clearCache {
+    [_lock lock];
+    [_noTextKeys removeAllObjects];
+    [_memBlocks removeAllObjects];
+    [_memLRU removeAllObjects];
+    _pendingNoTextSaves = 0;
+    [_lock unlock];
+    NSString *path = _noTextFilePath;
+    dispatch_async(_persistQueue, ^{
+        [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
+    });
 }
 
 @end

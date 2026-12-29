@@ -63,6 +63,9 @@ NS_ASSUME_NONNULL_BEGIN
                    settings:(SMTSettingsManager *)settings
                  completion:(void (^)(NSArray<NSString *> * _Nullable translations, NSString * _Nullable error))completion;
 
+/// Clears in-memory decoded UIImage cache, HTTP URLCache, and per-comic short SFX phrase cache
+- (void)clearMemoryCaches;
+
 @end
 
 NS_ASSUME_NONNULL_END

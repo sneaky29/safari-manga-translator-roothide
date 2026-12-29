@@ -9,7 +9,7 @@ typedef NS_ENUM(NSInteger, SMTEngineMode) {
     SMTEngineModeFreeGoogle = 2      // Apple Vision OCR + Batched Multi-Endpoint Google Translate (no key)
 };
 
-@interface SMTTextBlock : NSObject
+@interface SMTTextBlock : NSObject <NSCopying>
 @property (nonatomic, copy) NSString *bubbleId;
 @property (nonatomic, assign) CGRect unionRect;
 @property (nonatomic, strong) NSMutableArray<NSValue *> *lineRects;
@@ -65,6 +65,7 @@ typedef NS_ENUM(NSInteger, SMTEngineMode) {
 @property (nonatomic, assign) BOOL skipOutsideBubbleSFX;
 @property (nonatomic, assign) BOOL autoLearnStoryContext;
 @property (nonatomic, assign) BOOL autoTranslateTitles;
+@property (nonatomic, assign) BOOL prefetchNextChapter;
 
 - (BOOL)hasActiveAIApiKey;
 - (NSString *)activeApiKey;
@@ -96,6 +97,24 @@ typedef NS_ENUM(NSInteger, SMTEngineMode) {
                        chapterId:(nullable NSString *)chapterId
               contextFingerprint:(nullable NSString *)contextFingerprint
                         settings:(SMTSettingsManager *)settings;
+@end
+
+typedef NS_ENUM(NSInteger, SMTOCRCacheHitType) {
+    SMTOCRCacheHitTypeMiss = 0,
+    SMTOCRCacheHitTypeNoText = 1,
+    SMTOCRCacheHitTypeBlocks = 2
+};
+
+/// O(1) In-Memory + Persistent Disk Cache for Apple Vision OCR results & No-Text pure-art panels (independent of AI model!)
+@interface SMTOCRCache : NSObject
++ (instancetype)shared;
+
++ (NSString *)ocrKeyForImageID:(NSString *)imageID effectiveLanguage:(nullable NSString *)langCode;
+- (SMTOCRCacheHitType)lookupBlocksForKey:(NSString *)ocrKey
+                               outBlocks:(NSArray<SMTTextBlock *> * _Nullable * _Nullable)outBlocks;
+- (void)storeNoTextForKey:(NSString *)ocrKey;
+- (void)storeBlocks:(NSArray<SMTTextBlock *> *)blocks forKey:(NSString *)ocrKey;
+- (void)clearCache;
 @end
 
 NS_ASSUME_NONNULL_END
