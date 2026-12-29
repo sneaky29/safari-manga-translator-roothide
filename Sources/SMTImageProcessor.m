@@ -1396,13 +1396,6 @@ static BOOL smt_has_vertical_bubble_wall_between(const uint8_t *rgba, int imgW, 
         return;
     }
 
-    NSString *pageURL = [params[@"pageUrl"] isKindOfClass:[NSString class]] ? params[@"pageUrl"] : nil;
-    NSString *userAgent = [params[@"userAgent"] isKindOfClass:[NSString class]] ? params[@"userAgent"] : nil;
-    NSString *rawComicId = [params[@"comicId"] isKindOfClass:[NSString class]] ? params[@"comicId"] : nil;
-    NSString *comicTitle = [params[@"comicTitle"] isKindOfClass:[NSString class]] ? params[@"comicTitle"] : nil;
-    NSString *rawChapterId = [params[@"chapterId"] isKindOfClass:[NSString class]] ? params[@"chapterId"] : nil;
-    BOOL skipCache = [params[@"forceRefresh"] boolValue];
-
     SMTSettingsManager *settings = [[SMTSettingsManager shared] snapshotCopy];
 
     // If Full Multimodal AI Vision is selected, process items sequentially via single-image Vision pipeline
@@ -1619,7 +1612,8 @@ static BOOL smt_has_vertical_bubble_wall_between(const uint8_t *rgba, int imgW, 
     NSMutableArray<SMTStreamReadyPage *> *expressBuf = [NSMutableArray array];
     NSMutableArray<SMTStreamReadyPage *> *megaBuf = [NSMutableArray array];
 
-    __block void (^pumpPipeline)(BOOL forceCoalesceFlush) = nil;
+    __block void (^strongPumpHolder)(BOOL forceCoalesceFlush) = nil;
+    __block __weak void (^weakPumpPipeline)(BOOL forceCoalesceFlush) = nil;
 
     void (^checkFinishIfIdle)(void) = ^{
         BOOL shouldFinish = NO;
@@ -1638,7 +1632,7 @@ static BOOL smt_has_vertical_bubble_wall_between(const uint8_t *rgba, int imgW, 
         [pipeLock unlock];
 
         if (shouldFinish) {
-            pumpPipeline = nil; // break retain cycle cleanly
+            strongPumpHolder = nil; // break retain cycle cleanly
             if (streamId.length > 0) {
                 [self->_streamLock lock];
                 if (self->_activeStreams[streamId] == streamToken) [self->_activeStreams removeObjectForKey:streamId];
@@ -1712,7 +1706,7 @@ static BOOL smt_has_vertical_bubble_wall_between(const uint8_t *rgba, int imgW, 
                         });
                     }
                 }
-                void (^pumpRef)(BOOL) = pumpPipeline;
+                void (^pumpRef)(BOOL) = weakPumpPipeline;
                 if (pumpRef) pumpRef(NO);
                 checkFinishIfIdle();
                 return;
@@ -1725,7 +1719,7 @@ static BOOL smt_has_vertical_bubble_wall_between(const uint8_t *rgba, int imgW, 
             [pipeLock unlock];
 
             // Immediately pump next waiting Mega-Batch onto network while CPU cores render these images!
-            void (^pumpRef)(BOOL) = pumpPipeline;
+            void (^pumpRef)(BOOL) = weakPumpPipeline;
             if (pumpRef) pumpRef(NO);
 
             for (SMTStreamReadyPage *rp in batchPages) {
@@ -1770,7 +1764,7 @@ static BOOL smt_has_vertical_bubble_wall_between(const uint8_t *rgba, int imgW, 
         }];
     };
 
-    pumpPipeline = ^(BOOL forceCoalesceFlush) {
+    void (^pumpPipeline)(BOOL forceCoalesceFlush) = ^(BOOL forceCoalesceFlush) {
         if (streamToken.cancelled) {
             [pipeLock lock];
             [expressBuf removeAllObjects];
@@ -1846,11 +1840,13 @@ static BOOL smt_has_vertical_bubble_wall_between(const uint8_t *rgba, int imgW, 
                 [pipeLock lock];
                 coalesceTimerScheduled = NO;
                 [pipeLock unlock];
-                void (^pumpRef)(BOOL) = pumpPipeline;
+                void (^pumpRef)(BOOL) = weakPumpPipeline;
                 if (pumpRef) pumpRef(YES);
             });
         }
     };
+    strongPumpHolder = pumpPipeline;
+    weakPumpPipeline = pumpPipeline;
 
     // Launch 24-way parallel HTTP/2 downloads -> non-blocking 6-core Priority Neural Engine OCR pool
     for (NSDictionary *spec in workSpecs) {
