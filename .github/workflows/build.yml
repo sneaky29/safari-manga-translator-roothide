@@ -16,7 +16,7 @@ concurrency:
 
 jobs:
   build-deb:
-    runs-on: macos-14
+    runs-on: macos-latest
     timeout-minutes: 25
     outputs:
       full_version: ${{ steps.ver.outputs.full_version }}
@@ -45,20 +45,25 @@ jobs:
           echo "roothide_deb=${roothide_deb}" >> "$GITHUB_OUTPUT"
           echo "rootless_deb=${rootless_deb}" >> "$GITHUB_OUTPUT"
 
-      - name: Cache roothide/theos
+      - name: Cache roothide/theos & iOS 16.5 SDK
         uses: actions/cache@v4
         with:
           path: ${{ env.ROOTHIDE_THEOS }}
-          key: roothide-theos-${{ runner.os }}-${{ runner.arch }}-v2
+          key: roothide-theos-${{ runner.os }}-${{ runner.arch }}-ios165-v3
 
-      - name: Install prebuilt ldid & roothide/theos (zero Homebrew overhead)
+      - name: Install prebuilt ldid, roothide/theos & iOS 16.5 SDK (zero Homebrew overhead)
         run: |
           set -euo pipefail
           if [[ ! -d "$ROOTHIDE_THEOS/.git" ]]; then
             git clone --depth 1 --recursive --shallow-submodules https://github.com/roothide/theos.git "$ROOTHIDE_THEOS"
           fi
 
-          mkdir -p "$ROOTHIDE_THEOS/bin"
+          mkdir -p "$ROOTHIDE_THEOS/bin" "$ROOTHIDE_THEOS/sdks"
+          if [[ -z "$(ls -A "$ROOTHIDE_THEOS/sdks" 2>/dev/null | grep -i sdk || true)" ]]; then
+            curl -fsSL https://github.com/theos/sdks/releases/latest/download/iPhoneOS16.5.sdk.tar.xz \
+              | tar -xJf - -C "$ROOTHIDE_THEOS/sdks/"
+          fi
+
           if [[ ! -x "$ROOTHIDE_THEOS/bin/ldid" ]]; then
             arch_name="$(uname -m)"
             if [[ "$arch_name" == "arm64" ]]; then
