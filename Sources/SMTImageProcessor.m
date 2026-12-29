@@ -1632,6 +1632,7 @@ static BOOL smt_has_vertical_bubble_wall_between(const uint8_t *rgba, int imgW, 
         [pipeLock unlock];
 
         if (shouldFinish) {
+            (void)strongPumpHolder;
             strongPumpHolder = nil; // break retain cycle cleanly
             if (streamId.length > 0) {
                 [self->_streamLock lock];
@@ -1706,7 +1707,7 @@ static BOOL smt_has_vertical_bubble_wall_between(const uint8_t *rgba, int imgW, 
                         });
                     }
                 }
-                void (^pumpRef)(BOOL) = weakPumpPipeline;
+                void (^pumpRef)(BOOL) = strongPumpHolder;
                 if (pumpRef) pumpRef(NO);
                 checkFinishIfIdle();
                 return;
@@ -1719,7 +1720,7 @@ static BOOL smt_has_vertical_bubble_wall_between(const uint8_t *rgba, int imgW, 
             [pipeLock unlock];
 
             // Immediately pump next waiting Mega-Batch onto network while CPU cores render these images!
-            void (^pumpRef)(BOOL) = weakPumpPipeline;
+            void (^pumpRef)(BOOL) = strongPumpHolder;
             if (pumpRef) pumpRef(NO);
 
             for (SMTStreamReadyPage *rp in batchPages) {
