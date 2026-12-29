@@ -1,4 +1,4 @@
 #ifndef SMT_BUILD_INFO_H
 #define SMT_BUILD_INFO_H
-#define SMT_INSTALLED_VERSION @"1.8.0"
+#define SMT_INSTALLED_VERSION @"1.8.1"
 #endif

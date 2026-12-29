@@ -16,7 +16,7 @@ concurrency:
 
 jobs:
   build-deb:
-    runs-on: ubuntu-22.04
+    runs-on: macos-14
     timeout-minutes: 25
     outputs:
       full_version: ${{ steps.ver.outputs.full_version }}
@@ -45,62 +45,110 @@ jobs:
           echo "roothide_deb=${roothide_deb}" >> "$GITHUB_OUTPUT"
           echo "rootless_deb=${rootless_deb}" >> "$GITHUB_OUTPUT"
 
-      - name: Install Linux Theos prerequisites
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq build-essential fakeroot rsync curl perl zip git libxml2 libtinfo6 libz3-dev xz-utils zstd dpkg
-
-      - name: Cache roothide/theos + Clang 13 arm64e toolchain + iOS 16.5 SDK
+      - name: Cache roothide/theos
         uses: actions/cache@v4
         with:
           path: ${{ env.ROOTHIDE_THEOS }}
-          key: roothide-theos-${{ runner.os }}-${{ runner.arch }}-clang13-ios165-v3
+          key: roothide-theos-${{ runner.os }}-${{ runner.arch }}-v2
 
-      - name: Install roothide/theos, Clang 13 arm64e toolchain & iPhoneOS16.5 SDK
+      - name: Install prebuilt ldid & roothide/theos (zero Homebrew overhead)
         run: |
           set -euo pipefail
           if [[ ! -d "$ROOTHIDE_THEOS/.git" ]]; then
             git clone --depth 1 --recursive --shallow-submodules https://github.com/roothide/theos.git "$ROOTHIDE_THEOS"
           fi
 
-          mkdir -p "$ROOTHIDE_THEOS/toolchain" "$ROOTHIDE_THEOS/sdks" "$ROOTHIDE_THEOS/bin"
-
-          if [[ ! -x "$ROOTHIDE_THEOS/toolchain/linux/iphone/bin/clang" ]]; then
-            curl -fsSL https://github.com/kabiroberai/swift-toolchain-linux/releases/download/v2.3.0/swift-5.8-ubuntu22.04.tar.xz \
-              | tar -xJf - -C "$ROOTHIDE_THEOS/toolchain/"
-          fi
-
-          if [[ -z "$(ls -A "$ROOTHIDE_THEOS/sdks" 2>/dev/null | grep -i sdk || true)" ]]; then
-            curl -fsSL https://github.com/theos/sdks/releases/latest/download/iPhoneOS16.5.sdk.tar.xz \
-              | tar -xJf - -C "$ROOTHIDE_THEOS/sdks/"
-          fi
-
+          mkdir -p "$ROOTHIDE_THEOS/bin"
           if [[ ! -x "$ROOTHIDE_THEOS/bin/ldid" ]]; then
-            curl -fsSL https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus8/ldid_linux_x86_64 -o "$ROOTHIDE_THEOS/bin/ldid"
+            arch_name="$(uname -m)"
+            if [[ "$arch_name" == "arm64" ]]; then
+              ldid_url="https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus8/ldid_macosx_arm64"
+            else
+              ldid_url="https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus8/ldid_macosx_x86_64"
+            fi
+            curl -fsSL "$ldid_url" -o "$ROOTHIDE_THEOS/bin/ldid"
             chmod +x "$ROOTHIDE_THEOS/bin/ldid"
           fi
           echo "$ROOTHIDE_THEOS/bin" >> "$GITHUB_PATH"
-          echo "$ROOTHIDE_THEOS/toolchain/linux/iphone/bin" >> "$GITHUB_PATH"
 
       - name: Embed Safari UserScript & Build Info into C headers
         run: python3 scripts/embed_assets.py
 
-      - name: Build RootHide package (iphoneos-arm64e)
+      - name: Build RootHide package (iphoneos-arm64e) & Verify Apple PAC ABI
         run: |
           set -euo pipefail
           rm -rf .theos packages
           mkdir -p dist
-          THEOS="$ROOTHIDE_THEOS" make -j"$(nproc)" package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=roothide
+          THEOS="$ROOTHIDE_THEOS" make clean package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=roothide
           built_deb="$(ls packages/*arm64e*.deb packages/*.deb 2>/dev/null | head -n 1)"
           echo "Built RootHide DEB: $built_deb"
           test -f "$built_deb"
+
+          # Gate: Verify arm64e slice uses Apple Xcode PAC ABI (POINTER_FORMAT=12 & PAC-signed ObjC Block ISAs)
+          python3 - <<'PY'
+          import glob, struct
+          dylibs = glob.glob(".theos/obj/**/SafariMangaTranslator.dylib", recursive=True)
+          assert dylibs, "Compiled SafariMangaTranslator.dylib not found!"
+          buf = open(dylibs[0], "rb").read()
+          assert struct.unpack(">I", buf[:4])[0] == 0xCAFEBABE, "Expected FAT binary"
+          nfat = struct.unpack(">I", buf[4:8])[0]
+          s = None
+          for i in range(nfat):
+              ct, cs, off, sz, _ = struct.unpack(">IIIII", buf[8 + i*20 : 8 + (i+1)*20])
+              if cs == 0x80000002:
+                  s = buf[off : off + sz]
+                  break
+          assert s is not None, "Missing arm64e (0x80000002) slice!"
+          ncmds = struct.unpack("<I", s[16:20])[0]
+          off = 32
+          fix_off = 0
+          segs = []
+          for _ in range(ncmds):
+              cmd, cmdsize = struct.unpack("<II", s[off : off + 8])
+              if cmd == 0x19:
+                  vmaddr, vmsize, fileoff, filesize = struct.unpack("<QQQQ", s[off + 24 : off + 56])
+                  segs.append((fileoff, filesize))
+              elif cmd == (0x34 | 0x80000000):
+                  fix_off, _ = struct.unpack("<II", s[off + 8 : off + 16])
+              off += cmdsize
+          assert fix_off > 0, "Missing LC_DYLD_CHAINED_FIXUPS!"
+          starts_off = struct.unpack("<I", s[fix_off + 4 : fix_off + 8])[0]
+          st_base = fix_off + starts_off
+          seg_cnt = struct.unpack("<I", s[st_base : st_base + 4])[0]
+          seg_offs = struct.unpack(f"<{seg_cnt}I", s[st_base + 4 : st_base + 4 + 4*seg_cnt])
+          auth_binds = 0
+          ptr_fmts = set()
+          for si, so in enumerate(seg_offs):
+              if so == 0:
+                  continue
+              sb = st_base + so
+              _, page_sz, ptr_fmt, _, _, page_cnt = struct.unpack("<IHHQIH", s[sb : sb + 22])
+              ptr_fmts.add(ptr_fmt)
+              pstarts = struct.unpack(f"<{page_cnt}H", s[sb + 22 : sb + 22 + 2*page_cnt])
+              for pi, ps in enumerate(pstarts):
+                  if ps == 0xFFFF:
+                      continue
+                  p = segs[si][0] + pi * page_sz + ps
+                  while True:
+                      val = struct.unpack("<Q", s[p : p + 8])[0]
+                      if ((val >> 63) & 1) == 1 and ((val >> 62) & 1) == 1:
+                          auth_binds += 1
+                      nxt = (val >> 51) & 0x7FF
+                      if nxt == 0:
+                          break
+                      p += nxt * 8
+          print(f"Verified arm64e PAC ABI: pointer_formats={ptr_fmts}, auth_binds={auth_binds}")
+          assert 12 in ptr_fmts, f"Expected DYLD_CHAINED_PTR_ARM64E_USERLAND24 (12), got {ptr_fmts}"
+          assert auth_binds >= 500, f"Expected >=500 PAC-signed auth_binds (ObjC Block ISAs), got {auth_binds}"
+          PY
+
           cp "$built_deb" "dist/${{ steps.ver.outputs.roothide_deb }}"
 
       - name: Build Rootless package (iphoneos-arm64)
         run: |
           set -euo pipefail
           rm -rf .theos packages
-          THEOS="$ROOTHIDE_THEOS" make -j"$(nproc)" package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless
+          THEOS="$ROOTHIDE_THEOS" make clean package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless
           built_deb="$(ls packages/*.deb | head -n 1)"
           echo "Built Rootless DEB: $built_deb"
           test -f "$built_deb"
@@ -113,11 +161,7 @@ jobs:
           (
             cd dist
             for f in *.deb; do
-              if command -v shasum >/dev/null 2>&1; then
-                shasum -a 256 "$f" > "$f.sha256"
-              else
-                sha256sum "$f" > "$f.sha256"
-              fi
+              shasum -a 256 "$f" > "$f.sha256"
             done
           )
           cat > dist/RELEASE_NOTES.md <<'EOF'

@@ -243,8 +243,10 @@ static const char kSMTAttachedControllerKey = 0;
         [[SMTImageCache shared] clearCache];
         [[SMTOCRCache shared] clearCache];
         [[SMTTranslatorService shared] clearMemoryCaches];
-        _cachedCookies = nil;
-        _cachedCookiesAt = 0;
+        @synchronized (self) {
+            _cachedCookies = nil;
+            _cachedCookiesAt = 0;
+        }
         replyHandler(@{@"ok": @YES}, nil);
         return;
     }
@@ -444,14 +446,22 @@ static const char kSMTAttachedControllerKey = 0;
             }];
         };
 
+        NSArray<NSHTTPCookie *> *snapCookies = nil;
         NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
-        if (_cachedCookies && (now - _cachedCookiesAt) < 25.0) {
-            startStreamWithCookies(_cachedCookies);
+        @synchronized (self) {
+            if (_cachedCookies && (now - _cachedCookiesAt) < 25.0) {
+                snapCookies = _cachedCookies;
+            }
+        }
+        if (snapCookies) {
+            startStreamWithCookies(snapCookies);
         } else if (wv) {
             WKHTTPCookieStore *cookieStore = wv.configuration.websiteDataStore.httpCookieStore;
             [cookieStore getAllCookies:^(NSArray<NSHTTPCookie *> * _Nonnull cookies) {
-                self->_cachedCookies = [cookies copy];
-                self->_cachedCookiesAt = [[NSDate date] timeIntervalSince1970];
+                @synchronized (self) {
+                    self->_cachedCookies = [cookies copy];
+                    self->_cachedCookiesAt = [[NSDate date] timeIntervalSince1970];
+                }
                 startStreamWithCookies(cookies);
             }];
         } else {
@@ -462,10 +472,16 @@ static const char kSMTAttachedControllerKey = 0;
 
     if ([action isEqualToString:@"translateImageBatch"]) {
         WKWebView *wv = message.webView;
+        NSArray<NSHTTPCookie *> *snapCookies = nil;
         NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
-        if (_cachedCookies && (now - _cachedCookiesAt) < 25.0) {
+        @synchronized (self) {
+            if (_cachedCookies && (now - _cachedCookiesAt) < 25.0) {
+                snapCookies = _cachedCookies;
+            }
+        }
+        if (snapCookies) {
             [[SMTImageProcessor shared] processMangaImageBatchWithParams:body
-                                                                 cookies:_cachedCookies
+                                                                 cookies:snapCookies
                                                               completion:^(NSDictionary *result) {
                 dispatch_async(dispatch_get_main_queue(), ^{
                     replyHandler(result ?: @{@"ok": @NO}, nil);
@@ -474,8 +490,10 @@ static const char kSMTAttachedControllerKey = 0;
         } else if (wv) {
             WKHTTPCookieStore *cookieStore = wv.configuration.websiteDataStore.httpCookieStore;
             [cookieStore getAllCookies:^(NSArray<NSHTTPCookie *> * _Nonnull cookies) {
-                self->_cachedCookies = [cookies copy];
-                self->_cachedCookiesAt = [[NSDate date] timeIntervalSince1970];
+                @synchronized (self) {
+                    self->_cachedCookies = [cookies copy];
+                    self->_cachedCookiesAt = [[NSDate date] timeIntervalSince1970];
+                }
                 [[SMTImageProcessor shared] processMangaImageBatchWithParams:body
                                                                      cookies:cookies
                                                                   completion:^(NSDictionary *result) {
@@ -498,10 +516,16 @@ static const char kSMTAttachedControllerKey = 0;
 
     if ([action isEqualToString:@"translateImage"]) {
         WKWebView *wv = message.webView;
+        NSArray<NSHTTPCookie *> *snapCookies = nil;
         NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
-        if (_cachedCookies && (now - _cachedCookiesAt) < 25.0) {
+        @synchronized (self) {
+            if (_cachedCookies && (now - _cachedCookiesAt) < 25.0) {
+                snapCookies = _cachedCookies;
+            }
+        }
+        if (snapCookies) {
             [[SMTImageProcessor shared] processMangaImageWithParams:body
-                                                            cookies:_cachedCookies
+                                                            cookies:snapCookies
                                                          completion:^(NSDictionary *result) {
                 dispatch_async(dispatch_get_main_queue(), ^{
                     replyHandler(result ?: @{@"ok": @NO}, nil);
@@ -510,8 +534,10 @@ static const char kSMTAttachedControllerKey = 0;
         } else if (wv) {
             WKHTTPCookieStore *cookieStore = wv.configuration.websiteDataStore.httpCookieStore;
             [cookieStore getAllCookies:^(NSArray<NSHTTPCookie *> * _Nonnull cookies) {
-                self->_cachedCookies = [cookies copy];
-                self->_cachedCookiesAt = [[NSDate date] timeIntervalSince1970];
+                @synchronized (self) {
+                    self->_cachedCookies = [cookies copy];
+                    self->_cachedCookiesAt = [[NSDate date] timeIntervalSince1970];
+                }
                 [[SMTImageProcessor shared] processMangaImageWithParams:body
                                                                 cookies:cookies
                                                              completion:^(NSDictionary *result) {
