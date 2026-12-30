@@ -32,6 +32,8 @@ NS_ASSUME_NONNULL_BEGIN
 /// Append-only (first-write-wins) auto-extracted glossary & pronouns for this comic_id
 @property (nonatomic, copy) NSArray<NSString *> *learnedGlossary;
 @property (nonatomic, copy) NSArray<NSString *> *learnedPronouns;
+/// Latest 1-2 sentence scene & speaker relationship summary carried across chapters of this comic_id
+@property (nonatomic, copy) NSString *latestSceneSummary;
 
 - (NSString *)resolvedGenreDescription;
 - (NSString *)resolvedToneDescription;
@@ -77,7 +79,7 @@ NS_ASSUME_NONNULL_BEGIN
                                 pageIndex:(NSInteger)pageIndex
                            explicitPageId:(nullable NSString *)explicitPageId;
 
-/// Atomically snapshots Story Context + 1-2 preceding pages' read-only reference for (comicId, chapterId, pageIndex)
+/// Atomically snapshots Story Context + preceding dialogue sliding window (bridging from prevChapterId when starting/prefetching a new chapter)
 - (SMTPageTranslationContext *)preparePageContextForComicId:(nullable NSString *)rawComicId
                                                  comicTitle:(nullable NSString *)comicTitle
                                                   chapterId:(nullable NSString *)rawChapterId
@@ -85,6 +87,21 @@ NS_ASSUME_NONNULL_BEGIN
                                              explicitPageId:(nullable NSString *)explicitPageId
                                                     pageURL:(nullable NSString *)pageURL
                                                    settings:(SMTSettingsManager *)settings;
+
+- (SMTPageTranslationContext *)preparePageContextForComicId:(nullable NSString *)rawComicId
+                                                 comicTitle:(nullable NSString *)comicTitle
+                                                  chapterId:(nullable NSString *)rawChapterId
+                                              prevChapterId:(nullable NSString *)rawPrevChapterId
+                                                  pageIndex:(NSInteger)pageIndex
+                                             explicitPageId:(nullable NSString *)explicitPageId
+                                                    pageURL:(nullable NSString *)pageURL
+                                                   settings:(SMTSettingsManager *)settings;
+
+/// Returns YES if this comic/chapter already has locked pronouns or preceding translated dialogue lines to anchor parallel waves
+- (BOOL)hasEstablishedContextForComicId:(nullable NSString *)rawComicId
+                              chapterId:(nullable NSString *)rawChapterId
+                          prevChapterId:(nullable NSString *)rawPrevChapterId
+                                pageURL:(nullable NSString *)pageURL;
 
 /// Atomically records a completed page into the isolated (comicId, chapterId) sliding window at `pageIndex`
 /// and applies first-write-wins Story Context locking if `contextNotes` is provided.

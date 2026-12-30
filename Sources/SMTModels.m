@@ -575,7 +575,7 @@ static NSString *smt_normalize_multi_key_string(id val) {
         _keySetLock = [[NSLock alloc] init];
         _knownDiskKeys = [NSMutableSet setWithCapacity:256];
         _writesSincePrune = 0;
-        _diskDir = [NSTemporaryDirectory() stringByAppendingPathComponent:@"SMTTranslatedPanelsV6"];
+        _diskDir = [NSTemporaryDirectory() stringByAppendingPathComponent:@"SMTTranslatedPanelsV7"];
         NSFileManager *fm = [NSFileManager defaultManager];
         [fm createDirectoryAtPath:_diskDir
       withIntermediateDirectories:YES
@@ -617,7 +617,7 @@ static NSString *smt_normalize_multi_key_string(id val) {
         provider = [provider stringByAppendingString:@"+localpc"];
     }
     NSString *ctxFp = (effectiveMode == SMTEngineModeFreeGoogle) ? @"none" : (contextFingerprint ?: @"default");
-    NSString *raw = [NSString stringWithFormat:@"v6|c=%@|ch=%@|img=%@|ctx=%@|m=%ld|prov=%@|model=%@|lang=%@|uc=%d|fs=%.2f|sfx=%d",
+    NSString *raw = [NSString stringWithFormat:@"v7|c=%@|ch=%@|img=%@|ctx=%@|m=%ld|prov=%@|model=%@|lang=%@|uc=%d|fs=%.2f|sfx=%d",
                      comicId ?: @"",
                      chapterId ?: @"",
                      imageID ?: @"",
@@ -751,7 +751,7 @@ static NSString *smt_normalize_multi_key_string(id val) {
         _persistQueue = dispatch_queue_create("com.sneaky29.smt.ocrcache", DISPATCH_QUEUE_SERIAL);
         _pendingNoTextSaves = 0;
 
-        NSString *dir = [NSTemporaryDirectory() stringByAppendingPathComponent:@"SMTOCRMetaV1"];
+        NSString *dir = [NSTemporaryDirectory() stringByAppendingPathComponent:@"SMTOCRMetaV2"];
         [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
         _noTextFilePath = [dir stringByAppendingPathComponent:@"notext_keys.txt"];
         NSString *saved = [NSString stringWithContentsOfFile:_noTextFilePath encoding:NSUTF8StringEncoding error:nil];
@@ -765,7 +765,7 @@ static NSString *smt_normalize_multi_key_string(id val) {
 }
 
 + (NSString *)ocrKeyForImageID:(NSString *)imageID effectiveLanguage:(nullable NSString *)langCode {
-    NSString *raw = [NSString stringWithFormat:@"ocr1|%@|%@", langCode ?: @"auto", imageID ?: @""];
+    NSString *raw = [NSString stringWithFormat:@"ocr2|%@|%@", langCode ?: @"auto", imageID ?: @""];
     return [[SMTImageCache sha256:raw] substringToIndex:24];
 }
 

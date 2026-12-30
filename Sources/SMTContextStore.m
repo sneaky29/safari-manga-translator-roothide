@@ -3,10 +3,10 @@
 
 static NSString * const kSMTStoryProfilesDefaultsKey = @"com.sneaky29.safarimangatranslator.story_profiles.v1";
 static const NSUInteger kSMTMaxStoredComicProfiles   = 60;
-static const NSUInteger kSMTMaxActiveChapterSessions = 16;
-static const NSUInteger kSMTMaxLearnedGlossaryItems  = 24;
-static const NSUInteger kSMTMaxLearnedPronounItems   = 16;
-static const NSUInteger kSMTMaxLinesPerWindowPage    = 8;
+static const NSUInteger kSMTMaxActiveChapterSessions = 20;
+static const NSUInteger kSMTMaxLearnedGlossaryItems  = 32;
+static const NSUInteger kSMTMaxLearnedPronounItems   = 24;
+static const NSUInteger kSMTMaxLinesPerWindowPage    = 10;
 
 static NSString *smt_clean_line(id val, NSUInteger maxLen) {
     if (![val isKindOfClass:[NSString class]]) return @"";
@@ -44,6 +44,7 @@ static NSString *smt_clean_multiline(id val, NSUInteger maxLen) {
         _userPronouns = @"";
         _learnedGlossary = @[];
         _learnedPronouns = @[];
+        _latestSceneSummary = @"";
     }
     return self;
 }
@@ -60,6 +61,7 @@ static NSString *smt_clean_multiline(id val, NSUInteger maxLen) {
     c.userPronouns = self.userPronouns;
     c.learnedGlossary = [[NSArray alloc] initWithArray:self.learnedGlossary ?: @[] copyItems:YES];
     c.learnedPronouns = [[NSArray alloc] initWithArray:self.learnedPronouns ?: @[] copyItems:YES];
+    c.latestSceneSummary = self.latestSceneSummary;
     return c;
 }
 
@@ -79,6 +81,7 @@ static NSString *smt_clean_multiline(id val, NSUInteger maxLen) {
 
     ctx.userGlossary = smt_clean_multiline(dict[@"userGlossary"], 1800);
     ctx.userPronouns = smt_clean_multiline(dict[@"userPronouns"], 1800);
+    ctx.latestSceneSummary = smt_clean_line(dict[@"latestSceneSummary"], 240);
 
     if ([dict[@"learnedGlossary"] isKindOfClass:[NSArray class]]) {
         NSMutableArray<NSString *> *arr = [NSMutableArray array];
@@ -112,7 +115,8 @@ static NSString *smt_clean_multiline(id val, NSUInteger maxLen) {
         @"userGlossary": _userGlossary ?: @"",
         @"userPronouns": _userPronouns ?: @"",
         @"learnedGlossary": _learnedGlossary ?: @[],
-        @"learnedPronouns": _learnedPronouns ?: @[]
+        @"learnedPronouns": _learnedPronouns ?: @[],
+        @"latestSceneSummary": _latestSceneSummary ?: @""
     };
 }
 
@@ -223,12 +227,15 @@ static NSString *smt_clean_multiline(id val, NSUInteger maxLen) {
         if (learned.length > 0) [pronounLines addObject:learned];
     }
     if (pronounLines.count > 0) {
-        [sb appendString:@"- Bảng xưng hô nhân vật (pronouns — CẤM tự ý đổi ngôi xưng hô đã xác lập):\n"];
+        [sb appendString:@"- Bảng xưng hô nhân vật hai chiều (pronouns — BẮT BUỘC giữ đúng chiều người nói -> người nghe, TUYỆT ĐỐI CẤM ĐẢO VẾ):\n"];
         for (NSString *p in pronounLines) {
             [sb appendFormat:@"  • %@\n", p];
         }
     } else {
-        [sb appendString:@"- Bảng xưng hô nhân vật (pronouns): Giữ nhất quán tuyệt đối cặp đại từ xưng hô theo quan hệ nhân vật ở phần Tham chiếu trang trước và đúng thể loại truyện.\n"];
+        [sb appendString:@"- Bảng xưng hô nhân vật (pronouns): Xác định chính xác vai vế từng nhân vật qua kính ngữ/lối nói và phần Tham chiếu trang trước; giữ nhất quán tuyệt đối cả 2 chiều (A gọi B & B đáp lại A), CẤM đảo ngược vế!\n"];
+    }
+    if (_latestSceneSummary.length > 0) {
+        [sb appendFormat:@"- Tóm tắt mạch truyện & quan hệ gần nhất: %@\n", _latestSceneSummary];
     }
     [sb appendString:@"================================================================================="];
     return sb;
@@ -287,6 +294,7 @@ static NSString *smt_clean_multiline(id val, NSUInteger maxLen) {
     NSMutableDictionary<NSString *, SMTStoryContext *> *_profilesByComicId;
     NSMutableArray<NSString *> *_profileLRUOrder;
     NSMutableDictionary<NSString *, SMTChapterWindowSession *> *_sessionsByChapterKey;
+    NSMutableDictionary<NSString *, NSString *> *_lastActiveChapterByComicId;
 }
 
 + (instancetype)shared {
@@ -305,6 +313,7 @@ static NSString *smt_clean_multiline(id val, NSUInteger maxLen) {
         _profilesByComicId = [NSMutableDictionary dictionary];
         _profileLRUOrder = [NSMutableArray array];
         _sessionsByChapterKey = [NSMutableDictionary dictionary];
+        _lastActiveChapterByComicId = [NSMutableDictionary dictionary];
         [self loadPersistedProfilesUnlocked];
     }
     return self;
@@ -449,36 +458,132 @@ static NSString *smt_clean_multiline(id val, NSUInteger maxLen) {
     return sess;
 }
 
-- (NSString *)buildSlidingWindowUnlocked:(SMTChapterWindowSession *)session beforePageIndex:(NSInteger)pageIndex {
-    if (!session || pageIndex <= 0 || session.pagesByIndex.count == 0) {
-        return @"";
+- (nullable SMTChapterWindowSession *)findPreviousChapterSessionUnlockedForComicId:(NSString *)comicId
+                                                                  currentChapterId:(NSString *)currentChapterId
+                                                               explicitPrevChapter:(nullable NSString *)explicitPrevChapter {
+    if (explicitPrevChapter.length > 0 && ![explicitPrevChapter isEqualToString:currentChapterId]) {
+        NSString *pKey = [NSString stringWithFormat:@"%@||%@", comicId, explicitPrevChapter];
+        SMTChapterWindowSession *s = _sessionsByChapterKey[pKey];
+        if (s && s.pagesByIndex.count > 0) return s;
     }
-
-    // Collect up to 2 nearest completed pages strictly preceding `pageIndex` within [pageIndex - 4 .. pageIndex - 1]
-    NSMutableArray<SMTRecordedWindowPage *> *recentPages = [NSMutableArray arrayWithCapacity:2];
-    NSInteger minCandidate = MAX(0, pageIndex - 4);
-    for (NSInteger idx = pageIndex - 1; idx >= minCandidate; idx--) {
-        SMTRecordedWindowPage *rec = session.pagesByIndex[@(idx)];
-        if (rec && (rec.dialogueLines.count > 0 || rec.sceneSummary.length > 0)) {
-            [recentPages insertObject:rec atIndex:0];
-            if (recentPages.count >= 2) break;
+    NSString *lastChap = _lastActiveChapterByComicId[comicId];
+    if (lastChap.length > 0 && ![lastChap isEqualToString:currentChapterId]) {
+        NSString *pKey = [NSString stringWithFormat:@"%@||%@", comicId, lastChap];
+        SMTChapterWindowSession *s = _sessionsByChapterKey[pKey];
+        if (s && s.pagesByIndex.count > 0) return s;
+    }
+    NSString *prefix = [comicId stringByAppendingString:@"||"];
+    NSString *curKey = [NSString stringWithFormat:@"%@||%@", comicId, currentChapterId];
+    SMTChapterWindowSession *best = nil;
+    NSTimeInterval bestTs = -1.0;
+    for (NSString *k in _sessionsByChapterKey) {
+        if ([k hasPrefix:prefix] && ![k isEqualToString:curKey]) {
+            SMTChapterWindowSession *cand = _sessionsByChapterKey[k];
+            if (cand.pagesByIndex.count > 0 && cand.lastAccessTime > bestTs) {
+                bestTs = cand.lastAccessTime;
+                best = cand;
+            }
         }
     }
-    if (recentPages.count == 0) return @"";
+    return best;
+}
 
-    NSMutableString *sb = [NSMutableString stringWithCapacity:512];
-    [sb appendString:@"[THAM CHIẾU 1-2 TRANG LIỀN TRƯỚC TRONG CÙNG CHAPTER (CHỈ ĐỌC ĐỂ GIỮ MẠCH TRUYỆN & XƯNG HÔ — TUYỆT ĐỐI KHÔNG ĐƯA VÀO KẾT QUẢ JSON)]:\n"];
-    for (SMTRecordedWindowPage *pg in recentPages) {
-        if (pg.sceneSummary.length > 0) {
-            [sb appendFormat:@"- Trang #%ld (%@) [ Bối cảnh: %@ ]:\n", (long)pg.pageIndex, pg.pageId, pg.sceneSummary];
-        } else {
-            [sb appendFormat:@"- Trang #%ld (%@):\n", (long)pg.pageIndex, pg.pageId];
+- (NSString *)buildSlidingWindowUnlocked:(SMTChapterWindowSession *)session
+                             prevSession:(nullable SMTChapterWindowSession *)prevSession
+                         beforePageIndex:(NSInteger)pageIndex {
+    // 1. Collect up to 3 nearest dialogue-bearing pages in current chapter strictly preceding `pageIndex`
+    // (Scans across silent/action no-text slices up to 24 pages back so dialogue continuity never drops!)
+    NSMutableArray<SMTRecordedWindowPage *> *recentCurrent = [NSMutableArray arrayWithCapacity:3];
+    if (session && pageIndex > 0 && session.pagesByIndex.count > 0) {
+        NSArray<NSNumber *> *sortedKeys = [session.pagesByIndex.allKeys sortedArrayUsingSelector:@selector(compare:)];
+        for (NSInteger ki = (NSInteger)sortedKeys.count - 1; ki >= 0; ki--) {
+            NSInteger idx = sortedKeys[(NSUInteger)ki].integerValue;
+            if (idx >= pageIndex) continue;
+            if (pageIndex - idx > 28 && recentCurrent.count > 0) break;
+            SMTRecordedWindowPage *rec = session.pagesByIndex[@(idx)];
+            if (rec && (rec.dialogueLines.count > 0 || rec.sceneSummary.length > 0)) {
+                [recentCurrent insertObject:rec atIndex:0];
+                if (recentCurrent.count >= 3) break;
+            }
         }
-        for (NSDictionary<NSString *, NSString *> *pair in pg.dialogueLines) {
-            [sb appendFormat:@"  • \"%@\" => \"%@\"\n", pair[@"src"] ?: @"", pair[@"vi"] ?: @""];
+    }
+
+    // 2. Cross-Chapter Context Handoff: When translating/prefetching the start of Next Chapter (fewer than 2 preceding dialogue pages in current chapter),
+    // automatically pull the final 3 dialogue-bearing pages & scene context from the previous chapter of the SAME comic!
+    NSMutableArray<SMTRecordedWindowPage *> *prevTail = [NSMutableArray arrayWithCapacity:3];
+    if (recentCurrent.count < 2 && prevSession && prevSession.pagesByIndex.count > 0) {
+        NSArray<NSNumber *> *sortedPrev = [prevSession.pagesByIndex.allKeys sortedArrayUsingSelector:@selector(compare:)];
+        for (NSInteger ki = (NSInteger)sortedPrev.count - 1; ki >= 0; ki--) {
+            SMTRecordedWindowPage *rec = prevSession.pagesByIndex[sortedPrev[(NSUInteger)ki]];
+            if (rec && (rec.dialogueLines.count > 0 || rec.sceneSummary.length > 0)) {
+                [prevTail insertObject:rec atIndex:0];
+                if (prevTail.count >= 3) break;
+            }
+        }
+    }
+
+    if (recentCurrent.count == 0 && prevTail.count == 0) return @"";
+
+    NSMutableString *sb = [NSMutableString stringWithCapacity:768];
+    if (prevTail.count > 0) {
+        [sb appendString:@"[BỐI CẢNH & CÂU TỪ XƯNG HÔ TỪ CHAP HIỆN TẠI/TRƯỚC ĐÓ CỦA CÙNG BỘ TRUYỆN (CHỈ ĐỌC ĐỂ GIỮ NGUYÊN 100% VẾ XƯNG HÔ & MẠCH TRUYỆN KHI SANG CHAP KẾ TIẾP — KHÔNG ĐƯA VÀO JSON)]:\n"];
+        for (SMTRecordedWindowPage *pg in prevTail) {
+            if (pg.sceneSummary.length > 0) {
+                [sb appendFormat:@"- Chap trước Trang #%ld [ Bối cảnh: %@ ]:\n", (long)pg.pageIndex, pg.sceneSummary];
+            } else {
+                [sb appendFormat:@"- Chap trước Trang #%ld:\n", (long)pg.pageIndex];
+            }
+            for (NSDictionary<NSString *, NSString *> *pair in pg.dialogueLines) {
+                [sb appendFormat:@"  • \"%@\" => \"%@\"\n", pair[@"src"] ?: @"", pair[@"vi"] ?: @""];
+            }
+        }
+    }
+
+    if (recentCurrent.count > 0) {
+        [sb appendString:@"[THAM CHIẾU CÁC TRANG THOẠI LIỀN TRƯỚC TRONG CÙNG CHAPTER (CHỈ ĐỌC ĐỂ GIỮ ĐÚNG VẾ XƯNG HÔ A<->B & MẠCH TRUYỆN — TUYỆT ĐỐI KHÔNG ĐƯA VÀO KẾT QUẢ JSON)]:\n"];
+        for (SMTRecordedWindowPage *pg in recentCurrent) {
+            if (pg.sceneSummary.length > 0) {
+                [sb appendFormat:@"- Trang #%ld (%@) [ Bối cảnh: %@ ]:\n", (long)pg.pageIndex, pg.pageId, pg.sceneSummary];
+            } else {
+                [sb appendFormat:@"- Trang #%ld (%@):\n", (long)pg.pageIndex, pg.pageId];
+            }
+            for (NSDictionary<NSString *, NSString *> *pair in pg.dialogueLines) {
+                [sb appendFormat:@"  • \"%@\" => \"%@\"\n", pair[@"src"] ?: @"", pair[@"vi"] ?: @""];
+            }
         }
     }
     return [sb copy];
+}
+
+- (BOOL)hasEstablishedContextForComicId:(nullable NSString *)rawComicId
+                              chapterId:(nullable NSString *)rawChapterId
+                          prevChapterId:(nullable NSString *)rawPrevChapterId
+                                pageURL:(nullable NSString *)pageURL {
+    NSString *normComic = [SMTContextStore normalizeComicId:rawComicId fallbackPageURL:pageURL];
+    NSString *normChap = [SMTContextStore normalizeChapterId:rawChapterId fallbackPageURL:pageURL];
+    NSString *normPrev = rawPrevChapterId.length > 0 ? [SMTContextStore normalizeChapterId:rawPrevChapterId fallbackPageURL:nil] : nil;
+
+    __block BOOL established = NO;
+    dispatch_sync(_isolationQueue, ^{
+        SMTStoryContext *profile = _profilesByComicId[normComic];
+        if (profile && (profile.userPronouns.length > 0 || profile.learnedPronouns.count >= 2)) {
+            established = YES;
+            return;
+        }
+        NSString *sKey = [NSString stringWithFormat:@"%@||%@", normComic, normChap];
+        SMTChapterWindowSession *sess = _sessionsByChapterKey[sKey];
+        if (sess && sess.pagesByIndex.count > 0) {
+            established = YES;
+            return;
+        }
+        SMTChapterWindowSession *prevSess = [self findPreviousChapterSessionUnlockedForComicId:normComic
+                                                                              currentChapterId:normChap
+                                                                           explicitPrevChapter:normPrev];
+        if (prevSess && prevSess.pagesByIndex.count > 0) {
+            established = YES;
+        }
+    });
+    return established;
 }
 
 - (SMTPageTranslationContext *)preparePageContextForComicId:(nullable NSString *)rawComicId
@@ -488,8 +593,27 @@ static NSString *smt_clean_multiline(id val, NSUInteger maxLen) {
                                              explicitPageId:(nullable NSString *)explicitPageId
                                                     pageURL:(nullable NSString *)pageURL
                                                    settings:(SMTSettingsManager *)settings {
+    return [self preparePageContextForComicId:rawComicId
+                                   comicTitle:comicTitle
+                                    chapterId:rawChapterId
+                                prevChapterId:nil
+                                    pageIndex:pageIndex
+                               explicitPageId:explicitPageId
+                                      pageURL:pageURL
+                                     settings:settings];
+}
+
+- (SMTPageTranslationContext *)preparePageContextForComicId:(nullable NSString *)rawComicId
+                                                 comicTitle:(nullable NSString *)comicTitle
+                                                  chapterId:(nullable NSString *)rawChapterId
+                                              prevChapterId:(nullable NSString *)rawPrevChapterId
+                                                  pageIndex:(NSInteger)pageIndex
+                                             explicitPageId:(nullable NSString *)explicitPageId
+                                                    pageURL:(nullable NSString *)pageURL
+                                                   settings:(SMTSettingsManager *)settings {
     NSString *normComic = [SMTContextStore normalizeComicId:rawComicId fallbackPageURL:pageURL];
     NSString *normChap = [SMTContextStore normalizeChapterId:rawChapterId fallbackPageURL:pageURL];
+    NSString *normPrev = rawPrevChapterId.length > 0 ? [SMTContextStore normalizeChapterId:rawPrevChapterId fallbackPageURL:nil] : nil;
     NSInteger safeIdx = pageIndex >= 0 ? pageIndex : 0;
     NSString *canonPageId = [SMTContextStore canonicalPageIdForChapterId:normChap
                                                                pageIndex:safeIdx
@@ -502,7 +626,10 @@ static NSString *smt_clean_multiline(id val, NSUInteger maxLen) {
         SMTStoryContext *profile = [self getOrCreateProfileUnlocked:normComic comicTitle:comicTitle];
         storySnapshot = [profile copy];
         SMTChapterWindowSession *sess = [self getOrCreateSessionUnlockedForComicId:normComic chapterId:normChap];
-        windowRef = [self buildSlidingWindowUnlocked:sess beforePageIndex:safeIdx];
+        SMTChapterWindowSession *prevSess = [self findPreviousChapterSessionUnlockedForComicId:normComic
+                                                                              currentChapterId:normChap
+                                                                           explicitPrevChapter:normPrev];
+        windowRef = [self buildSlidingWindowUnlocked:sess prevSession:prevSess beforePageIndex:safeIdx];
     });
 
     SMTPageTranslationContext *ctx = [[SMTPageTranslationContext alloc] init];
@@ -515,11 +642,13 @@ static NSString *smt_clean_multiline(id val, NSUInteger maxLen) {
     ctx.slidingWindowReference = windowRef;
 
     BOOL needsGenreLock = [storySnapshot.genre.lowercaseString isEqualToString:@"auto"] && storySnapshot.lockedDetectedGenre.length == 0;
-    // Hyper-Speed optimization: Only emit extra context_notes on initial locking batch or every 30th page!
-    // Eliminates ~180 extra output tokens on 95% of batches while keeping glossary & pronouns fresh.
-    BOOL periodicRefreshDue = (safeIdx == 0) || ((safeIdx % 30) == 0);
+    // Keep learning active until real character pronouns (>= 4 bidirectional entries) are locked (never starved by Page 0 title banners!),
+    // at the start of every new chapter (safeIdx <= 3), and every 10th slice thereafter to keep pronouns & scene_summary up to date!
+    BOOL needsInitialPronounLock = (storySnapshot.userPronouns.length == 0 && storySnapshot.learnedPronouns.count < 4);
+    BOOL periodicRefreshDue = (safeIdx <= 3) || ((safeIdx % 10) == 0);
     BOOL canStillLearn = settings.autoLearnStoryContext &&
         (needsGenreLock ||
+         needsInitialPronounLock ||
          (periodicRefreshDue &&
           (storySnapshot.learnedGlossary.count < kSMTMaxLearnedGlossaryItems ||
            storySnapshot.learnedPronouns.count < kSMTMaxLearnedPronounItems)));
@@ -566,11 +695,14 @@ static NSString *smt_extract_lhs_key(NSString *entry, NSString *sep) {
             rec.dialogueLines = [pairs copy];
             rec.sceneSummary = sceneNote;
             sess.pagesByIndex[@(pageCtx.pageIndex)] = rec;
+            if (pairs.count > 0) {
+                self->_lastActiveChapterByComicId[pageCtx.comicId] = pageCtx.chapterId;
+            }
 
             // Keep chapter window dictionary bounded if a chapter has 150+ images
-            if (sess.pagesByIndex.count > 40) {
+            if (sess.pagesByIndex.count > 56) {
                 NSArray<NSNumber *> *sortedIdx = [sess.pagesByIndex.allKeys sortedArrayUsingSelector:@selector(compare:)];
-                NSUInteger excess = sortedIdx.count - 32;
+                NSUInteger excess = sortedIdx.count - 44;
                 for (NSUInteger i = 0; i < excess; i++) {
                     [sess.pagesByIndex removeObjectForKey:sortedIdx[i]];
                 }
@@ -583,6 +715,11 @@ static NSString *smt_extract_lhs_key(NSString *entry, NSString *sep) {
         }
         SMTStoryContext *profile = [self getOrCreateProfileUnlocked:pageCtx.comicId comicTitle:pageCtx.comicTitle];
         BOOL changedProfile = NO;
+
+        if (sceneNote.length >= 8 && ![sceneNote containsString:@"tóm tắt"] && ![profile.latestSceneSummary isEqualToString:sceneNote]) {
+            profile.latestSceneSummary = sceneNote;
+            changedProfile = YES;
+        }
 
         if ([profile.genre.lowercaseString isEqualToString:@"auto"] && profile.lockedDetectedGenre.length == 0 && pairs.count >= 2) {
             NSString *detG = smt_clean_line(contextNotes[@"detected_genre"], 64);
@@ -669,8 +806,10 @@ static NSString *smt_extract_lhs_key(NSString *entry, NSString *sep) {
             }
             for (id item in (NSArray *)rawPron) {
                 if (updatedPron.count >= kSMTMaxLearnedPronounItems) break;
-                NSString *line = smt_clean_line(item, 120);
+                NSString *line = smt_clean_line(item, 130);
                 if (![line containsString:@":"]) continue;
+                NSString *lowLine = line.lowercaseString;
+                if ([lowLine containsString:@"a -> b"] || [lowLine containsString:@"xưng - hô"]) continue;
                 NSString *pairKey = smt_extract_lhs_key(line, @":");
                 if (pairKey.length >= 3 && ![existingPairs containsObject:pairKey]) {
                     [existingPairs addObject:pairKey];
@@ -768,6 +907,8 @@ static NSString *smt_extract_lhs_key(NSString *entry, NSString *sep) {
         p.lockedDetectedTone = @"";
         p.learnedGlossary = @[];
         p.learnedPronouns = @[];
+        p.latestSceneSummary = @"";
+        [self->_lastActiveChapterByComicId removeObjectForKey:normComic];
         if (!clearLearnedOnly) {
             p.genre = @"auto";
             p.tone = @"auto";

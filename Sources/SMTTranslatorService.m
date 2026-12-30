@@ -72,6 +72,11 @@ static NSString * const kSMTSafariUserAgent =
                                     apiKey:(NSString *)key
                                    session:(NSURLSession *)targetSession
                                 completion:(void (^)(NSArray<NSString *> * _Nullable models, NSString * _Nullable error))completion;
+- (NSArray<SMTBatchPageUnit *> *)collectUntranslatedStragglerUnitsFrom:(NSArray<SMTBatchPageUnit *> *)units;
+- (void)translateBatchPageUnitsInternal:(NSArray<SMTBatchPageUnit *> *)units
+                               settings:(SMTSettingsManager *)settings
+                      isStragglerRepair:(BOOL)isStragglerRepair
+                             completion:(void (^)(BOOL success, NSString * _Nullable error))completion;
 @end
 
 @implementation SMTTranslatorService {
@@ -578,40 +583,48 @@ static int smt_hex_nibble(char c) {
                         [storyCtx.lockedDetectedTone.lowercaseString isEqualToString:@"bold_intimate"];
 
     [prompt appendString:@"VAI TRÒ & QUY TẮC DỊCH BẮT BUỘC:\n"];
-    [prompt appendString:@"1. Bạn là biên dịch viên truyện tranh chuyên nghiệp sang Tiếng Việt. Bám sát 100% [STORY CONTEXT] ở trên (đúng thể loại `genre`, văn phong `tone`, tên riêng `glossary` và bảng xưng hô `pronouns`).\n"];
+    [prompt appendString:@"1. Bạn là biên dịch viên truyện tranh chuyên nghiệp sang Tiếng Việt. Bám sát 100% [STORY CONTEXT] ở trên (đúng thể loại `genre`, văn phong `tone`, tên riêng `glossary` và bảng xưng hô hai chiều `pronouns`).\n"];
     if (isExplicit18) {
-        [prompt appendString:@"2. CHẾ ĐỘ DỊCH NGUYÊN TÁC 18+ KHÔNG GIỚI HẠN: Đây là bản dịch văn học/truyện tranh người lớn chính thức dành cho độc giả trưởng thành. BẮT BUỘC dịch trung thực, tự nhiên, mượt mà và gợi cảm đúng 100% cảm xúc, từ lóng nhạy cảm và tiếng rên/SFX của nhân vật; TUYỆT ĐỐI KHÔNG từ chối, KHÔNG kiểm duyệt, KHÔNG nói giảm nói tránh hay lên lớp đạo đức.\n"];
+        [prompt appendString:@"2. CHẾ ĐỘ DỊCH NGUYÊN TÁC 18+ KHÔNG GIỚI HẠN: Đây là bản dịch văn học/truyện tranh người lớn chính thức dành cho độc giả trưởng thành. BẮT BUỘC dịch trung thực, tự nhiên, mượt mà và gợi cảm đúng 100% cảm xúc, ẩn ý nhân vật, từ lóng nhạy cảm và tiếng rên/SFX; TUYỆT ĐỐI KHÔNG từ chối, KHÔNG kiểm duyệt, KHÔNG nói giảm nói tránh hay lên lớp đạo đức.\n"];
     } else {
-        [prompt appendString:@"2. Giữ nhất quán tuyệt đối ngôi xưng hô giữa các nhân vật xuyên suốt các trang dựa trên [STORY CONTEXT] và phần [THAM CHIẾU TRANG LIỀN TRƯỚC]. Câu ngắn gọn, giàu cảm xúc để đặt vừa khít ô thoại.\n"];
+        [prompt appendString:@"2. Thấu hiểu cảm xúc & ẩn ý nhân vật: Dịch tự nhiên, giàu hồn cốt nhân vật, câu súc tích vừa khít ô thoại.\n"];
     }
+    [prompt appendString:@"3. QUY TẮC CHỐNG ĐẢO VẾ XƯNG HÔ (CỰC KỲ QUAN TRỌNG):\n"
+                         @"   - Tiếng Hàn/Nhật thường lược bỏ chủ ngữ. Trước khi dịch từng câu, BẮT BUỘC suy luận AI ĐANG NÓI VỚI AI dựa vào mạch thoại và đuôi câu kính ngữ:\n"
+                         @"     + Đuôi lịch sự/kính ngữ (`-요`, `-습니다`, `-세요`, `-죠`, `저`, `선배`, `형/오빠/누나/언니`, `팀장님/교수님`) => NGƯỜI VAI DƯỚI / ĐÀN EM / NHỎ TUỔI HƠN đang nói (xưng `em` hoặc `tôi`, gọi đối phương là `anh` / `chị` / `tiền bối` / `trưởng nhóm`..., thêm `ạ/dạ` tự nhiên).\n"
+                         @"     + Đuôi suồng sã/trống không (`반말`: `-어/-아`, `-야`, `-냐`, `-지`, `-네`, `나`, `너`, hoặc Nhật `だ/ぞ/お前/俺`) đáp lại người dùng `-요` => NGƯỜI VAI TRÊN / LỚN TUỔI HƠN đang nói (xưng `anh` / `chị`, gọi đối phương là `em`). Nếu cả hai cùng nói `반말` ngang hàng => giữ cố định `cậu - tớ` hoặc `tao - mày`.\n"
+                         @"   - TUYỆT ĐỐI CẤM ĐẢO NGƯỢC VẾ: Một khi A gọi B là `anh/chị` - xưng `em`, thì khi B đáp lại A, B BẮT BUỘC xưng `anh/chị` - gọi `em` (CẤM dịch thành B cũng xưng `em` gọi `anh/chị`, và CẤM tự ý nhảy sang `tôi - cậu` / `tao - mày`).\n"
+                         @"   - Độc thoại nội tâm (nghĩ trong đầu): Tự xưng `mình` (hoặc `tao`/`ta` đúng cá tính), khi nhắc tới người kia vẫn giữ đúng danh xưng cố định (`anh ấy`, `chị ấy`, `tiền bối`, `em ấy`).\n"
+                         @"4. DỊCH ĐẦY ĐỦ 100% MỌI BÓNG THOẠI & TỪ NHỎ / SFX:\n"
+                         @"   - BẮT BUỘC dịch KHÔNG BỎ SÓT bất kỳ `bubble_id` nào, kể cả câu hỏi ngắn, từ cảm thán, tiếng cười/thở/SFX nhỏ (ví dụ: `\"하하\"` -> `\"Haha\"`, `\"어?\"` -> `\"Hả?\"`, `\"음...\"` -> `\"Ừm...\"`, `\"근데 그건 왜요?\"` -> `\"Mà sao anh/chị lại hỏi chuyện đó ạ?\"`). CHỈ đặt `\"vi\":\"\"` nếu chuỗi gốc là tên miền/logo web lậu (`JJAPTOON`, `NEWTOKI`, `.COM`).\n"];
 
     if (isVision) {
-        [prompt appendString:@"3. QUY TẮC VISION (`box_2d`) & ÁNH XẠ (`page_id`, `bubble_id`):\n"
-                             @"   - Phát hiện mọi cụm chữ thoại/bảng hiệu (cả chữ dọc Nhật lẫn chữ ngang Hàn/Trung/Anh).\n"
+        [prompt appendString:@"5. QUY TẮC VISION (`box_2d`) & ÁNH XẠ (`page_id`, `bubble_id`):\n"
+                             @"   - Phát hiện mọi cụm chữ thoại/SFX/bảng hiệu (cả chữ dọc Nhật lẫn chữ ngang Hàn/Trung/Anh).\n"
                              @"   - `box_2d` là `[ymin, xmin, ymax, xmax]` (0..1000) bao SÁT chữ gốc bên trong bóng thoại, KHÔNG chạm đường viền bóng thoại. Bỏ qua logo/watermark web.\n"
-                             @"   - Chỉ trả về DUY NHẤT 1 JSON Object:\n"
-                             @"{\"page_id\":\"<page_id yêu cầu>\",\"bubbles\":[{\"bubble_id\":\"<page_id>_b0\",\"box_2d\":[ymin,xmin,ymax,xmax],\"src\":\"<chữ gốc>\",\"vi\":\"<bản dịch>\"}]}\n"];
+                             @"   - Chỉ trả về DUY NHẤT 1 JSON Object (viết `scene_thought` trước để chốt người nói & xưng hô):\n"
+                             @"{\"scene_thought\":\"<phân tích ngắn ai nói câu nào, vai trên/dưới & cảm xúc>\",\"page_id\":\"<page_id yêu cầu>\",\"bubbles\":[{\"bubble_id\":\"<page_id>_b0\",\"box_2d\":[ymin,xmin,ymax,xmax],\"src\":\"<chữ gốc>\",\"vi\":\"<bản dịch>\"}]}\n"];
         return prompt;
     }
 
     if (isMultiBatch) {
-        [prompt appendString:@"3. QUY TẮC LÔ NHIỀU TRANG LIÊN TIẾP (`batch_id`, `page_id`, `bubble_id`):\n"
-                             @"   - Các trang trong `pages` nối tiếp nhau theo thứ tự đọc — giữ mạch thoại và xưng hô liền mạch từ đầu tới cuối lô!\n"
-                             @"   - Sao chép CHÍNH XÁC 100% `batch_id`, từng `page_id` và từng `bubble_id` từ Input sang Output (rác OCR/watermark đặt `\"vi\":\"\"`).\n"
-                             @"4. CHỈ trả về DUY NHẤT 1 JSON Object hợp lệ:\n"];
+        [prompt appendString:@"5. QUY TẮC LÔ NHIỀU TRANG LIÊN TIẾP (`scene_thought`, `batch_id`, `page_id`, `bubble_id`):\n"
+                             @"   - Viết trường `scene_thought` ĐẦU TIÊN (1-2 câu ngắn xác định lượt lời từng nhân vật, ai dùng kính ngữ `-요` vs `반말`, chiều xưng hô A<->B và ẩn ý cảm xúc) rồi mới dịch `pages`.\n"
+                             @"   - Sao chép CHÍNH XÁC 100% `batch_id`, từng `page_id` và ĐẦY ĐỦ MỌI `bubble_id` từ Input sang Output.\n"
+                             @"6. CHỈ trả về DUY NHẤT 1 JSON Object hợp lệ:\n"];
         if (wantsContextNotes) {
-            [prompt appendString:@"{\"batch_id\":\"<batch_id>\",\"pages\":[{\"page_id\":\"<page_id>\",\"items\":[{\"bubble_id\":\"<bubble_id>\",\"vi\":\"...\"}]}],\"context_notes\":{\"detected_genre\":\"action_system|murim_cultivation|school_slice|romance_drama|fantasy_isekai|thriller_noir|mature_18\",\"detected_tone\":\"natural_comic|casual_street|archaic_wuxia|polite_emotional|bold_intimate\",\"glossary\":[\"Từ gốc = Tên Việt\"],\"pronouns\":[\"A -> B: Xưng - Hô\"]}}"];
+            [prompt appendString:@"{\"scene_thought\":\"<ai nói với ai, kính ngữ/vai vế & ẩn ý>\",\"batch_id\":\"<batch_id>\",\"pages\":[{\"page_id\":\"<page_id>\",\"items\":[{\"bubble_id\":\"<bubble_id>\",\"vi\":\"...\"}]}],\"context_notes\":{\"scene_summary\":\"<1 câu bối cảnh & ai đang đối thoại>\",\"detected_genre\":\"action_system|murim_cultivation|school_slice|romance_drama|fantasy_isekai|thriller_noir|mature_18\",\"detected_tone\":\"natural_comic|casual_street|archaic_wuxia|polite_emotional|bold_intimate\",\"glossary\":[\"Từ gốc = Tên Việt\"],\"pronouns\":[\"Nhân vật A -> Nhân vật B: em - anh\", \"Nhân vật B -> Nhân vật A: anh - em\"]}}"];
         } else {
-            [prompt appendString:@"{\"batch_id\":\"<batch_id>\",\"pages\":[{\"page_id\":\"<page_id>\",\"items\":[{\"bubble_id\":\"<bubble_id>\",\"vi\":\"...\"}]}]}"];
+            [prompt appendString:@"{\"scene_thought\":\"<ai nói với ai, kính ngữ/vai vế & ẩn ý>\",\"batch_id\":\"<batch_id>\",\"pages\":[{\"page_id\":\"<page_id>\",\"items\":[{\"bubble_id\":\"<bubble_id>\",\"vi\":\"...\"}]}]}"];
         }
     } else {
-        [prompt appendString:@"3. QUY TẮC ÁNH XẠ (`page_id` & `bubble_id`):\n"
-                             @"   - Sao chép CHÍNH XÁC 100% `page_id` và từng `bubble_id` từ Input sang Output (rác OCR/watermark đặt `\"vi\":\"\"`).\n"
-                             @"4. CHỈ trả về DUY NHẤT 1 JSON Object hợp lệ:\n"];
+        [prompt appendString:@"5. QUY TẮC ÁNH XẠ (`scene_thought`, `page_id` & `bubble_id`):\n"
+                             @"   - Viết `scene_thought` ĐẦU TIÊN (1 câu ngắn chốt người nói, vai vế kính ngữ `-요` vs `반말` và ẩn ý cảm xúc) rồi dịch ĐẦY ĐỦ MỌI `bubble_id`.\n"
+                             @"6. CHỈ trả về DUY NHẤT 1 JSON Object hợp lệ:\n"];
         if (wantsContextNotes) {
-            [prompt appendString:@"{\"page_id\":\"<page_id>\",\"items\":[{\"bubble_id\":\"<bubble_id>\",\"vi\":\"...\"}],\"context_notes\":{\"detected_genre\":\"action_system|murim_cultivation|school_slice|romance_drama|fantasy_isekai|thriller_noir|mature_18\",\"detected_tone\":\"natural_comic|casual_street|archaic_wuxia|polite_emotional|bold_intimate\",\"glossary\":[\"Từ gốc = Tên Việt\"],\"pronouns\":[\"A -> B: Xưng - Hô\"]}}"];
+            [prompt appendString:@"{\"scene_thought\":\"<ai nói với ai, kính ngữ/vai vế & ẩn ý>\",\"page_id\":\"<page_id>\",\"items\":[{\"bubble_id\":\"<bubble_id>\",\"vi\":\"...\"}],\"context_notes\":{\"scene_summary\":\"<1 câu bối cảnh & ai đang đối thoại>\",\"detected_genre\":\"action_system|murim_cultivation|school_slice|romance_drama|fantasy_isekai|thriller_noir|mature_18\",\"detected_tone\":\"natural_comic|casual_street|archaic_wuxia|polite_emotional|bold_intimate\",\"glossary\":[\"Từ gốc = Tên Việt\"],\"pronouns\":[\"Nhân vật A -> Nhân vật B: em - anh\", \"Nhân vật B -> Nhân vật A: anh - em\"]}}"];
         } else {
-            [prompt appendString:@"{\"page_id\":\"<page_id>\",\"items\":[{\"bubble_id\":\"<bubble_id>\",\"vi\":\"...\"}]}"];
+            [prompt appendString:@"{\"scene_thought\":\"<ai nói với ai, kính ngữ/vai vế & ẩn ý>\",\"page_id\":\"<page_id>\",\"items\":[{\"bubble_id\":\"<bubble_id>\",\"vi\":\"...\"}]}"];
         }
     }
     return prompt;
@@ -690,18 +703,26 @@ static int smt_hex_nibble(char c) {
         return NO;
     }
 
-    // Build exact lookup maps across all units in this batch
+    // Build exact & normalized lookup maps across all units in this batch
     NSMutableDictionary<NSString *, SMTTextBlock *> *blockByBubbleId = [NSMutableDictionary dictionary];
     NSMutableDictionary<NSString *, NSString *> *expectedPageByBubbleId = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *, SMTBatchPageUnit *> *unitByPageId = [NSMutableDictionary dictionaryWithCapacity:units.count];
     NSMutableSet<NSString *> *validPageIds = [NSMutableSet setWithCapacity:units.count];
     NSUInteger totalBlocksCount = 0;
 
     for (SMTBatchPageUnit *u in units) {
-        [validPageIds addObject:u.pageContext.pageId];
-        for (SMTTextBlock *b in u.blocks) {
+        NSString *pid = u.pageContext.pageId;
+        [validPageIds addObject:pid];
+        unitByPageId[pid] = u;
+        for (NSUInteger bi = 0; bi < u.blocks.count; bi++) {
+            SMTTextBlock *b = u.blocks[bi];
             if (b.bubbleId.length > 0) {
                 blockByBubbleId[b.bubbleId] = b;
-                expectedPageByBubbleId[b.bubbleId] = u.pageContext.pageId;
+                expectedPageByBubbleId[b.bubbleId] = pid;
+                // Also register alternate `<pageId>_b<idx>` alias in case model inserts `_b`
+                NSString *altBid = [NSString stringWithFormat:@"%@_b%lu", pid, (unsigned long)bi];
+                blockByBubbleId[altBid] = b;
+                expectedPageByBubbleId[altBid] = pid;
                 totalBlocksCount++;
             }
         }
@@ -711,25 +732,32 @@ static int smt_hex_nibble(char c) {
 
     NSArray *singleArr = [dict[@"items"] isKindOfClass:[NSArray class]]
         ? dict[@"items"]
-        : ([dict[@"translations"] isKindOfClass:[NSArray class]] ? dict[@"translations"] : nil);
+        : ([dict[@"translations"] isKindOfClass:[NSArray class]]
+            ? dict[@"translations"]
+            : ([dict[@"bubbles"] isKindOfClass:[NSArray class]] ? dict[@"bubbles"] : nil));
 
     if (units.count == 1 && singleArr != nil) {
         // Single-page schema
+        SMTBatchPageUnit *onlyUnit = units.firstObject;
         NSString *retPageId = [dict[@"page_id"] isKindOfClass:[NSString class]]
             ? [(NSString *)dict[@"page_id"] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]
             : @"";
-        if (retPageId.length == 0 || ![retPageId isEqualToString:expectedBatchId]) {
+        if (retPageId.length > 0 && ![retPageId isEqualToString:expectedBatchId]) {
             if (outError) *outError = [NSString stringWithFormat:@"Lệch page_id (mong đợi '%@', nhận '%@').", expectedBatchId, retPageId];
             return NO;
         }
-        for (NSDictionary *item in singleArr) {
+        for (NSUInteger idx = 0; idx < singleArr.count; idx++) {
+            NSDictionary *item = singleArr[idx];
             if (![item isKindOfClass:[NSDictionary class]]) continue;
             NSString *bid = [item[@"bubble_id"] isKindOfClass:[NSString class]]
                 ? [(NSString *)item[@"bubble_id"] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]
                 : @"";
-            id viVal = item[@"vi"];
-            if (bid.length == 0 || ![viVal isKindOfClass:[NSString class]]) continue;
-            SMTTextBlock *target = blockByBubbleId[bid];
+            id viVal = item[@"vi"] ?: (item[@"translation"] ?: item[@"text"]);
+            if (![viVal isKindOfClass:[NSString class]]) continue;
+            SMTTextBlock *target = bid.length > 0 ? blockByBubbleId[bid] : nil;
+            if (!target && singleArr.count == onlyUnit.blocks.count && idx < onlyUnit.blocks.count) {
+                target = onlyUnit.blocks[idx];
+            }
             if (target) {
                 target.translatedText = [(NSString *)viVal stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
                 matchedCount++;
@@ -750,21 +778,36 @@ static int smt_hex_nibble(char c) {
                 ? [(NSString *)pgObj[@"page_id"] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]
                 : @"";
             if (pgId.length == 0 || ![validPageIds containsObject:pgId]) continue;
+            SMTBatchPageUnit *pageUnit = unitByPageId[pgId];
             NSArray *transArr = [pgObj[@"items"] isKindOfClass:[NSArray class]]
                 ? pgObj[@"items"]
-                : ([pgObj[@"translations"] isKindOfClass:[NSArray class]] ? pgObj[@"translations"] : nil);
+                : ([pgObj[@"translations"] isKindOfClass:[NSArray class]]
+                    ? pgObj[@"translations"]
+                    : ([pgObj[@"bubbles"] isKindOfClass:[NSArray class]] ? pgObj[@"bubbles"] : nil));
             if (!transArr) continue;
 
-            for (NSDictionary *item in transArr) {
+            for (NSUInteger idx = 0; idx < transArr.count; idx++) {
+                NSDictionary *item = transArr[idx];
                 if (![item isKindOfClass:[NSDictionary class]]) continue;
                 NSString *bid = [item[@"bubble_id"] isKindOfClass:[NSString class]]
                     ? [(NSString *)item[@"bubble_id"] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]
                     : @"";
-                id viVal = item[@"vi"];
-                if (bid.length == 0 || ![viVal isKindOfClass:[NSString class]]) continue;
-                // Double lock: bubble_id MUST belong to this exact page_id!
-                if (![expectedPageByBubbleId[bid] isEqualToString:pgId]) continue;
-                SMTTextBlock *target = blockByBubbleId[bid];
+                id viVal = item[@"vi"] ?: (item[@"translation"] ?: item[@"text"]);
+                if (![viVal isKindOfClass:[NSString class]]) continue;
+
+                SMTTextBlock *target = nil;
+                if (bid.length > 0 && [expectedPageByBubbleId[bid] isEqualToString:pgId]) {
+                    target = blockByBubbleId[bid];
+                } else if (bid.length > 0) {
+                    // Recover short local bubble index like "0" or "b0" scoped inside verified `pgId`
+                    NSString *prefixed = [NSString stringWithFormat:@"%@_%@", pgId, bid];
+                    if ([expectedPageByBubbleId[prefixed] isEqualToString:pgId]) {
+                        target = blockByBubbleId[prefixed];
+                    }
+                }
+                if (!target && pageUnit && transArr.count == pageUnit.blocks.count && idx < pageUnit.blocks.count) {
+                    target = pageUnit.blocks[idx];
+                }
                 if (target) {
                     target.translatedText = [(NSString *)viVal stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
                     matchedCount++;
@@ -772,7 +815,7 @@ static int smt_hex_nibble(char c) {
             }
         }
     } else {
-        if (outError) *outError = @"Thiếu cấu trúc 'translations' hoặc 'pages' trong JSON trả về.";
+        if (outError) *outError = @"Thiếu cấu trúc 'items'/'translations' hoặc 'pages' trong JSON trả về.";
         return NO;
     }
 
@@ -832,10 +875,31 @@ static int smt_hex_nibble(char c) {
     [_phraseCacheLock unlock];
 }
 
+static BOOL smt_has_cjk_or_hangul_dialogue(NSString *text) {
+    if (text.length == 0) return NO;
+    NSString *low = text.lowercaseString;
+    if ([low containsString:@"newtoki"] || [low containsString:@"manatoki"] || [low containsString:@"booktoki"] ||
+        [low containsString:@"newxtoon"] || [low containsString:@"jjaptoon"] || [low containsString:@"agatoon"] ||
+        [low containsString:@"copytoon"] || [low containsString:@"toonkor"] || [low containsString:@"hodu"] ||
+        [low containsString:@"funbe"] || [low containsString:@"wfwf"] || [low containsString:@"blacktoon"] ||
+        [low containsString:@"뉴토키"] || [low containsString:@"마나토끼"] || [low containsString:@"북토끼"] ||
+        [low containsString:@"짭툰"] || [low containsString:@"툰코"] || [low containsString:@"아가툰"] ||
+        [low containsString:@"늑대닷컴"] || [low containsString:@"펀비"]) {
+        return NO;
+    }
+    for (NSUInteger i = 0; i < text.length; i++) {
+        unichar ch = [text characterAtIndex:i];
+        if ((ch >= 0xAC00 && ch <= 0xD7AF) || (ch >= 0x3130 && ch <= 0x318F) ||
+            (ch >= 0x3040 && ch <= 0x30FF) || (ch >= 0x4E00 && ch <= 0x9FFF)) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
 - (void)recordBatchUnitsToContextStore:(NSArray<SMTBatchPageUnit *> *)units
                           contextNotes:(nullable NSDictionary *)ctxNotes
                               settings:(SMTSettingsManager *)settings {
-    [self harvestShortPhrasesFromUnits:units settings:settings];
     for (NSUInteger i = 0; i < units.count; i++) {
         SMTBatchPageUnit *u = units[i];
         [[SMTContextStore shared] recordCompletedPage:u.pageContext
@@ -845,62 +909,57 @@ static int smt_hex_nibble(char c) {
     }
 }
 
+- (NSArray<SMTBatchPageUnit *> *)collectUntranslatedStragglerUnitsFrom:(NSArray<SMTBatchPageUnit *> *)units {
+    NSMutableArray<SMTBatchPageUnit *> *stragglers = [NSMutableArray array];
+    for (SMTBatchPageUnit *u in units) {
+        NSMutableArray<SMTTextBlock *> *missed = [NSMutableArray array];
+        for (SMTTextBlock *b in u.blocks) {
+            NSString *vi = [b.translatedText stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            if (vi.length == 0 && smt_has_cjk_or_hangul_dialogue(b.sourceText)) {
+                [missed addObject:b];
+            }
+        }
+        if (missed.count > 0) {
+            SMTBatchPageUnit *su = [[SMTBatchPageUnit alloc] init];
+            su.pageContext = u.pageContext;
+            su.blocks = missed;
+            [stragglers addObject:su];
+        }
+    }
+    return stragglers;
+}
+
 - (void)translateBatchPageUnits:(NSArray<SMTBatchPageUnit *> *)units
                        settings:(SMTSettingsManager *)settings
                      completion:(void (^)(BOOL success, NSString * _Nullable error))completion {
+    [self translateBatchPageUnitsInternal:units settings:settings isStragglerRepair:NO completion:completion];
+}
+
+- (void)translateBatchPageUnitsInternal:(NSArray<SMTBatchPageUnit *> *)units
+                               settings:(SMTSettingsManager *)settings
+                      isStragglerRepair:(BOOL)isStragglerRepair
+                             completion:(void (^)(BOOL success, NSString * _Nullable error))completion {
     if (units.count == 0) {
         completion(YES, nil);
         return;
     }
 
-    // 0ms Instant Per-Comic Short Phrase/SFX/Exclamation Pre-fill (eliminates redundant LLM tokens on repeated moans/exclamations!)
-    NSMutableArray<SMTBatchPageUnit *> *pendingUnits = [NSMutableArray arrayWithCapacity:units.count];
-    [_phraseCacheLock lock];
-    for (SMTBatchPageUnit *u in units) {
-        NSString *scope = [self shortPhraseScopeKeyForComicId:u.pageContext.comicId settings:settings];
-        NSDictionary<NSString *, NSString *> *dict = _shortPhraseCacheByComic[scope];
-        NSMutableArray<SMTTextBlock *> *remBlocks = [NSMutableArray arrayWithCapacity:u.blocks.count];
-        for (SMTTextBlock *b in u.blocks) {
-            NSString *src = [b.sourceText stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-            NSString *hit = (dict && src.length >= 1 && src.length <= 14) ? dict[src] : nil;
-            if (hit.length > 0) {
-                b.translatedText = hit;
-            } else {
-                [remBlocks addObject:b];
-            }
-        }
-        if (remBlocks.count > 0) {
-            SMTBatchPageUnit *sub = [[SMTBatchPageUnit alloc] init];
-            sub.pageContext = u.pageContext;
-            sub.blocks = remBlocks;
-            [pendingUnits addObject:sub];
-        }
-    }
-    [_phraseCacheLock unlock];
-
-    if (pendingUnits.count == 0) {
-        [self recordBatchUnitsToContextStore:units contextNotes:nil settings:settings];
-        completion(YES, nil);
-        return;
-    }
-
-    NSArray<SMTBatchPageUnit *> *fullUnits = units;
-    units = pendingUnits;
-
+    // IMPORTANT: Never strip short bubbles out of AI batches!
+    // Sending 100% of every page's bubbles intact ensures the LLM sees full speaker-turn alternation (A -> B -> A)
+    // and never pastes frozen pronouns from another speaker onto short Korean/Japanese sentences!
     if (settings.engineMode == SMTEngineModeFreeGoogle || ![settings hasActiveAIApiKey]) {
-        [self translateBatchUnitsWithFreeGoogle:units settings:settings completion:^(BOOL ok, NSString * _Nullable err) {
-            if (ok) [self harvestShortPhrasesFromUnits:fullUnits settings:settings];
-            completion(ok, err);
-        }];
+        [self translateBatchUnitsWithFreeGoogle:units settings:settings completion:completion];
         return;
     }
 
     SMTPageTranslationContext *leadCtx = units.firstObject.pageContext;
     BOOL wantsNotes = NO;
-    for (SMTBatchPageUnit *u in units) {
-        if (u.pageContext.wantsContextNotes) {
-            wantsNotes = YES;
-            break;
+    if (!isStragglerRepair) {
+        for (SMTBatchPageUnit *u in units) {
+            if (u.pageContext.wantsContextNotes) {
+                wantsNotes = YES;
+                break;
+            }
         }
     }
     NSString *systemPrompt = [SMTTranslatorService buildPinnedSystemPromptWithStoryContext:leadCtx.storyContext
@@ -910,11 +969,31 @@ static int smt_hex_nibble(char c) {
     NSString *expectedBatchId = @"";
     NSString *userPrompt = [SMTTranslatorService buildUserPromptForBatchUnits:units outExpectedId:&expectedBatchId];
 
+    // Automatic Straggler Bubble Repair: If a large batch left 1-2 small Hangul/Kana/CJK bubbles empty, repair them before rendering!
     void (^wrappedDone)(BOOL, NSString * _Nullable) = ^(BOOL ok, NSString * _Nullable err) {
-        if (ok && fullUnits != units) {
-            [self harvestShortPhrasesFromUnits:fullUnits settings:settings];
+        if (!ok || isStragglerRepair) {
+            completion(ok, err);
+            return;
         }
-        completion(ok, err);
+        NSArray<SMTBatchPageUnit *> *stragglers = [self collectUntranslatedStragglerUnitsFrom:units];
+        if (stragglers.count == 0) {
+            completion(YES, nil);
+            return;
+        }
+        [self translateBatchPageUnitsInternal:stragglers settings:settings isStragglerRepair:YES completion:^(BOOL repOk, NSString * _Nullable repErr) {
+            (void)repOk; (void)repErr;
+            NSArray<SMTBatchPageUnit *> *stillMissed = [self collectUntranslatedStragglerUnitsFrom:units];
+            if (stillMissed.count > 0) {
+                [self translateBatchUnitsWithFreeGoogle:stillMissed settings:settings completion:^(BOOL gOk, NSString * _Nullable gErr) {
+                    (void)gOk; (void)gErr;
+                    [self recordBatchUnitsToContextStore:units contextNotes:nil settings:settings];
+                    completion(YES, nil);
+                }];
+            } else {
+                [self recordBatchUnitsToContextStore:units contextNotes:nil settings:settings];
+                completion(YES, nil);
+            }
+        }];
     };
 
     // Step A: Hybrid Option 3 -> Check if Local PC (RTX 3060 Ti via Wi-Fi) is preferred and currently awake!
@@ -934,7 +1013,7 @@ static int smt_hex_nibble(char c) {
                                      units:units
                                 completion:^(BOOL ok, NSInteger code, NSDictionary *ctxNotes, NSString *pcErr) {
                 if (ok) {
-                    [self recordBatchUnitsToContextStore:fullUnits contextNotes:ctxNotes settings:settings];
+                    [self recordBatchUnitsToContextStore:units contextNotes:ctxNotes settings:settings];
                     wrappedDone(YES, nil);
                     return;
                 }
@@ -1188,19 +1267,15 @@ static int smt_hex_nibble(char c) {
     }
 
     NSString *lowModel = chosenModel.lowercaseString;
-    // Disable <think> completely ("none") on DeepSeek V4/V4.1/R1, GLM-5/4, Qwen3/QwQ, Ornith so responses arrive in ~0.7s instead of 12s!
-    // Keep "low" for xAI/TeamSocLo Grok 4.5/4.6/4.7 & GPT-5.
-    BOOL wantsNoThinking = allowReasoning &&
+    // Enable focused "low" character-intent & honorific thinking across reasoning models so speaker turns & pronouns never flip!
+    BOOL supportsReasoningEffort = allowReasoning &&
         ([lowModel containsString:@"deepseek-v4"] || [lowModel containsString:@"deepseek-r1"] ||
          [lowModel containsString:@"glm-5"] || [lowModel containsString:@"glm-4"] ||
          [lowModel containsString:@"qwen3"] || [lowModel containsString:@"qwq"] ||
-         [lowModel containsString:@"ornith"] || [lowModel containsString:@"nemotron"]);
-    BOOL wantsLowReasoning = allowReasoning && !wantsNoThinking &&
-        ([lowModel hasPrefix:@"grok-4.5"] || [lowModel hasPrefix:@"grok-4.6"] || [lowModel hasPrefix:@"grok-4.7"] ||
+         [lowModel containsString:@"ornith"] || [lowModel containsString:@"nemotron"] ||
+         [lowModel hasPrefix:@"grok-4.5"] || [lowModel hasPrefix:@"grok-4.6"] || [lowModel hasPrefix:@"grok-4.7"] ||
          [lowModel hasPrefix:@"gpt-5"]);
-    if (wantsNoThinking) {
-        body[@"reasoning_effort"] = @"none";
-    } else if (wantsLowReasoning) {
+    if (supportsReasoningEffort) {
         body[@"reasoning_effort"] = @"low";
     }
     // Pin Local PC Ollama model hot in RTX 3060 Ti VRAM (zero 5s reload lag!) and bound KV cache to 4096 so 100% stays on GPU!
@@ -1274,11 +1349,11 @@ static int smt_hex_nibble(char c) {
         NSString *apiErr = [SMTTranslatorService extractAPIErrorMessage:json];
 
         if (code == 400 && apiErr) {
-            if (((isLocalPC && allowReasoning) || wantsNoThinking || wantsLowReasoning) &&
+            if (((isLocalPC && allowReasoning) || supportsReasoningEffort) &&
                 (isLocalPC ||
                  [apiErr rangeOfString:@"reasoning" options:NSCaseInsensitiveSearch].location != NSNotFound ||
                  [apiErr rangeOfString:@"Unsupported" options:NSCaseInsensitiveSearch].location != NSNotFound ||
-                 [apiErr rangeOfString:@"none" options:NSCaseInsensitiveSearch].location != NSNotFound)) {
+                 [apiErr rangeOfString:@"low" options:NSCaseInsensitiveSearch].location != NSNotFound)) {
                 [self executeOpenAIBatchAtBase:normalizedBase
                                       provider:providerTag
                                        keyPool:keyPool
@@ -1374,11 +1449,12 @@ static int smt_hex_nibble(char c) {
         @"responseMimeType": @"application/json"
     } mutableCopy];
     NSString *lowGModel = model.lowercaseString;
-    BOOL appliedThinkingZero = NO;
-    if (allowThinkingOff && ([lowGModel containsString:@"2.5"] || [lowGModel containsString:@"2.6"]) && ![lowGModel containsString:@"pro"]) {
-        // Eliminates 4-8s hidden thinking latency on Gemini 2.5 Flash / Flash-Lite (10x faster response!)
-        genCfg[@"thinkingConfig"] = @{@"thinkingBudget": @(0)};
-        appliedThinkingZero = YES;
+    BOOL appliedThinkingBudget = NO;
+    if (allowThinkingOff && ([lowGModel containsString:@"2.5"] || [lowGModel containsString:@"2.6"])) {
+        // Allocate focused 1024-token Thinking budget on Gemini 2.5/2.6 so the model reasons through Korean/Japanese speaker turns,
+        // honorific hierarchy (-요 vs 반말), bidirectional pronouns, and character emotional subtext before outputting JSON!
+        genCfg[@"thinkingConfig"] = @{@"thinkingBudget": @(1024)};
+        appliedThinkingBudget = YES;
     }
 
     NSDictionary *body = @{
@@ -1401,7 +1477,7 @@ static int smt_hex_nibble(char c) {
     [[_session dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
         NSInteger code = [resp isKindOfClass:[NSHTTPURLResponse class]] ? ((NSHTTPURLResponse *)resp).statusCode : 0;
 
-        if (code == 400 && appliedThinkingZero) {
+        if (code == 400 && appliedThinkingBudget) {
             [self executeGeminiBatchWithKeyPool:keyPool
                                      keyAttempt:keyAttempt
                                           model:model

@@ -246,9 +246,34 @@
     return deriveReadingContextForLocation(location, document);
   }
 
+  function recordAndResolvePrevChapterId(comicId, chapterId) {
+    if (!comicId || !chapterId) return '';
+    try {
+      const curKey = 'smt_cur_chap_' + comicId;
+      const prevKey = 'smt_prev_chap_' + comicId;
+      const lastCur = sessionStorage.getItem(curKey) || '';
+      if (lastCur && lastCur !== chapterId) {
+        sessionStorage.setItem(prevKey, lastCur);
+        sessionStorage.setItem(curKey, chapterId);
+        return lastCur;
+      }
+      if (!lastCur) {
+        sessionStorage.setItem(curKey, chapterId);
+      }
+      const savedPrev = sessionStorage.getItem(prevKey) || '';
+      return savedPrev !== chapterId ? savedPrev : '';
+    } catch (_) {
+      return '';
+    }
+  }
+
   function getActiveReadingContext() {
     if (!currentReadingCtx || location.href !== lastObservedHref) {
       currentReadingCtx = deriveReadingContext();
+      currentReadingCtx.prevChapterId = recordAndResolvePrevChapterId(
+        currentReadingCtx.comicId,
+        currentReadingCtx.chapterId
+      );
       lastObservedHref = location.href;
     }
     return currentReadingCtx;
@@ -258,6 +283,7 @@
     if (location.href === lastObservedHref && currentReadingCtx) return;
     const prevKey = currentReadingCtx ? currentReadingCtx.sessionKey : '';
     const nextCtx = deriveReadingContext();
+    nextCtx.prevChapterId = recordAndResolvePrevChapterId(nextCtx.comicId, nextCtx.chapterId);
     lastObservedHref = location.href;
     currentReadingCtx = nextCtx;
 
@@ -815,6 +841,11 @@
       updateBatchPill();
     }
     updateUIState();
+    // Chain the next predictive 10-slice live-scroll wave smoothly once the active wave drains down,
+    // ensuring every wave inherits the freshly locked pronouns & dialogue from the slices right above it!
+    if (liveScrollActive && !batchRunning && navGen === navigationGeneration && countPendingStreamItems() <= 3) {
+      onWindowScrollForLiveHorizon();
+    }
   };
 
   async function extractPanelSourcePayload(el, st) {
@@ -917,6 +948,8 @@
         comicId: ctx.comicId,
         comicTitle: ctx.comicTitle,
         chapterId: ctx.chapterId,
+        prevChapterId: opts.prevChapterId || ctx.prevChapterId || '',
+        sequentialContext: !!opts.sequentialContext,
         pageLangHint: ctx.pageLangHint,
         pageUrl: location.href,
         userAgent: navigator.userAgent,
@@ -1028,6 +1061,28 @@
     prefetchedChapterUrls.add(nextHref);
     nextChapPrefetchInFlight = true;
     try {
+      const currentCtx = getActiveReadingContext();
+      const curPanels = scanComicPanels(false);
+      // Ensure current chapter's closing scene & pronouns are committed in SMTContextStore BEFORE prefetching Next Chapter!
+      if (curPanels.length >= 2) {
+        const tailStart = Math.max(0, curPanels.length - 5);
+        const tailIdleSpecs = [];
+        for (let i = tailStart; i < curPanels.length; i++) {
+          const st = panelState.get(curPanels[i]);
+          if (st && st.status === 'idle') {
+            tailIdleSpecs.push({ el: curPanels[i], express: false });
+          }
+        }
+        if (tailIdleSpecs.length > 0) {
+          await launchHyperStreamForPanelSpecs(tailIdleSpecs, {
+            isBatch: false,
+            forceRefresh: false,
+            sequentialContext: true,
+          });
+          if (batchRunning) return;
+        }
+      }
+
       const resp = await fetch(nextHref, { credentials: 'same-origin' });
       if (!resp.ok) return;
       const html = await resp.text();
@@ -1040,7 +1095,7 @@
       const explicitNodes = doc.querySelectorAll(EXPLICIT_READER_PANEL_SELECTOR);
       const rawImgs = explicitNodes.length >= 2 ? Array.from(explicitNodes) : Array.from(doc.querySelectorAll('img'));
 
-      // Extract first 18 reader panels of the Next Chapter (~5-6 dialogue pages = just 1 background Mega-Batch!)
+      // Extract first 18 reader panels of Next Chapter and translate sequentially with explicit bridge to `prevChapterId` (current chapter)!
       const prefetchItems = [];
       let pageIdx = 0;
       for (const img of rawImgs) {
@@ -1083,10 +1138,12 @@
         action: 'translateChapterStream',
         streamId: `prefetch_${fnv1aHex(nextHref)}`,
         silentPrefetch: true,
-        comicId: nextCtx.comicId,
-        comicTitle: nextCtx.comicTitle,
+        sequentialContext: true,
+        comicId: nextCtx.comicId || currentCtx.comicId,
+        comicTitle: nextCtx.comicTitle || currentCtx.comicTitle,
         chapterId: nextCtx.chapterId,
-        pageLangHint: nextCtx.pageLangHint,
+        prevChapterId: currentCtx.chapterId,
+        pageLangHint: nextCtx.pageLangHint || currentCtx.pageLangHint,
         pageUrl: nextHref,
         userAgent: navigator.userAgent,
         forceRefresh: false,
@@ -1100,7 +1157,7 @@
   }
 
   function checkLiveScrollPrefetchTrigger() {
-    if (settings.prefetchNextChapter === false || batchRunning) return;
+    if (settings.prefetchNextChapter === false || batchRunning || countPendingStreamItems() > 0) return;
     const panels = scanComicPanels(false);
     if (panels.length < 2) return;
     let finishedCount = 0;
@@ -1110,7 +1167,7 @@
     }
     const docEl = document.documentElement;
     const scrollProgress = (window.scrollY + (window.innerHeight || 1024)) / Math.max(1, docEl.scrollHeight || 1);
-    if (finishedCount >= Math.ceil(panels.length * 0.65) || scrollProgress >= 0.70) {
+    if (finishedCount >= Math.ceil(panels.length * 0.70) || (scrollProgress >= 0.72 && finishedCount >= Math.min(4, panels.length))) {
       maybePrefetchNextChapter();
     }
   }
@@ -1151,10 +1208,14 @@
       }
     }
 
-    const combined = expressSpecs.concat(horizonSpecs);
+    // Always dispatch on-screen Express slices immediately; pace off-screen 24,000px (~30-page) predictive horizon
+    // in ordered 10-slice contextual waves so each wave inherits the exact locked pronouns & dialogue from the wave above!
+    const pendingInFlight = countPendingStreamItems();
+    const waveHorizon = pendingInFlight <= 4 ? horizonSpecs.slice(0, 10) : [];
+    const combined = expressSpecs.concat(waveHorizon);
     if (combined.length > 0) {
       launchHyperStreamForPanelSpecs(combined, { isBatch: false, forceRefresh: false });
-    } else {
+    } else if (pendingInFlight === 0) {
       checkLiveScrollPrefetchTrigger();
     }
   }

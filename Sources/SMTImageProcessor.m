@@ -214,8 +214,15 @@ static const NSInteger kSMTMaxConcurrentOCRWorkers = 6;
     NSString *low = t.lowercaseString;
     if ([low containsString:@"http://"] || [low containsString:@"https://"] || [low containsString:@"www."]) return YES;
     if ([low containsString:@"newtoki"] || [low containsString:@"manatoki"] || [low containsString:@"booktoki"] ||
-        [low containsString:@"newxtoon"] || [low containsString:@"toonkor"] || [low containsString:@"rawkuma"] ||
-        [low containsString:@"baozimh"] || [low containsString:@".com"] || [low containsString:@".net"] ||
+        [low containsString:@"newxtoon"] || [low containsString:@"toonkor"] || [low containsString:@"jjaptoon"] ||
+        [low containsString:@"agatoon"] || [low containsString:@"copytoon"] || [low containsString:@"hoducomics"] ||
+        [low containsString:@"hodutoon"] || [low containsString:@"funbe"] || [low containsString:@"wfwf"] ||
+        [low containsString:@"marumaru"] || [low containsString:@"blacktoon"] || [low containsString:@"wolfdot"] ||
+        [low containsString:@"rawkuma"] || [low containsString:@"baozimh"] || [low containsString:@"colamanga"] ||
+        [low containsString:@"뉴토키"] || [low containsString:@"마나토끼"] || [low containsString:@"북토끼"] ||
+        [low containsString:@"짭툰"] || [low containsString:@"툰코"] || [low containsString:@"아가툰"] ||
+        [low containsString:@"늑대닷컴"] || [low containsString:@"펀비"] ||
+        [low containsString:@".com"] || [low containsString:@".net"] ||
         [low containsString:@".org"] || [low containsString:@".kr"]) {
         return YES;
     }
@@ -406,11 +413,12 @@ static BOOL smt_has_vertical_bubble_wall_between(const uint8_t *rgba, int imgW, 
     if (imgW < 60 || imgH < 60) return @[];
 
     NSMutableArray<NSValue *> *tiles = [NSMutableArray array];
-    // Standard Webtoon slices (e.g. newxtoon5.com 720x2500) run in ONE single fast Neural Engine pass without seam splits!
-    if (imgH > 3600 && imgH > (size_t)(imgW * 4.8)) {
-        size_t tileH = MIN((size_t)3000, (size_t)(imgW * 4.5));
-        if (tileH < 1200) tileH = 1200;
-        size_t overlap = 240;
+    // Preserve 100% horizontal 720px CoreML detector sharpness on tall Webtoon strips (e.g. 720x2500):
+    // Tiling at ~1.95x width (~1400px tall with 220px overlap) prevents Apple Vision from downscaling width to 300px,
+    // catching thin Hangul strokes ("근데 그건 왜요?") and tiny tilted SFX ("하하") reliably while 2D Flood-Fill still renders seam-free on the full image!
+    if (imgH > 1550 && imgH > (size_t)(imgW * 2.15)) {
+        size_t tileH = MAX((size_t)1080, MIN((size_t)1480, (size_t)(imgW * 1.95)));
+        size_t overlap = 220;
         size_t y = 0;
         while (y < imgH) {
             size_t h = MIN(tileH, imgH - y);
@@ -429,9 +437,6 @@ static BOOL smt_has_vertical_bubble_wall_between(const uint8_t *rgba, int imgW, 
     else if ([effLang isEqualToString:@"zh"]) langs = @[@"zh-Hans", @"zh-Hant", @"en-US"];
     else if ([effLang isEqualToString:@"en"]) langs = @[@"en-US"];
 
-    // Skip expensive post-OCR lexicon dictionary pass on Korean/Japanese/Chinese (35% faster & preserves comic slang/SFX!)
-    BOOL useLangCorrection = [effLang isEqualToString:@"en"];
-
     NSMutableArray<SMTOCRLine *> *rawLines = [NSMutableArray array];
 
     for (NSValue *tv in tiles) {
@@ -442,7 +447,8 @@ static BOOL smt_has_vertical_bubble_wall_between(const uint8_t *rgba, int imgW, 
 
             VNRecognizeTextRequest *req = [[VNRecognizeTextRequest alloc] init];
             req.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
-            req.usesLanguageCorrection = useLangCorrection;
+            req.usesLanguageCorrection = YES;
+            req.minimumTextHeight = 0.007f;
             if (@available(iOS 16.0, *)) {
                 req.revision = VNRecognizeTextRequestRevision3;
                 req.automaticallyDetectsLanguage = [effLang isEqualToString:@"auto"];
@@ -458,7 +464,7 @@ static BOOL smt_has_vertical_bubble_wall_between(const uint8_t *rgba, int imgW, 
 
             for (VNRecognizedTextObservation *obs in req.results) {
                 VNRecognizedText *top = [[obs topCandidates:1] firstObject];
-                if (!top || top.confidence < 0.22) continue;
+                if (!top || top.confidence < 0.16) continue;
                 if ([SMTImageProcessor isNoiseOrWatermark:top.string]) continue;
 
                 CGRect bb = obs.boundingBox;
@@ -466,7 +472,7 @@ static BOOL smt_has_vertical_bubble_wall_between(const uint8_t *rgba, int imgW, 
                 CGFloat py = tileR.origin.y + (1.0 - bb.origin.y - bb.size.height) * tileR.size.height;
                 CGFloat pw = bb.size.width * tileR.size.width;
                 CGFloat ph = bb.size.height * tileR.size.height;
-                if (pw < 5 || ph < 7) continue;
+                if (pw < 4 || ph < 6) continue;
 
                 CGRect lineRect = CGRectIntegral(CGRectMake(px, py, pw, ph));
                 NSString *candText = [top.string stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
@@ -1465,8 +1471,11 @@ static BOOL smt_has_vertical_bubble_wall_between(const uint8_t *rgba, int imgW, 
     NSString *rawComicId = [params[@"comicId"] isKindOfClass:[NSString class]] ? params[@"comicId"] : nil;
     NSString *comicTitle = [params[@"comicTitle"] isKindOfClass:[NSString class]] ? params[@"comicTitle"] : nil;
     NSString *rawChapterId = [params[@"chapterId"] isKindOfClass:[NSString class]] ? params[@"chapterId"] : nil;
+    NSString *rawPrevChapterId = [params[@"prevChapterId"] isKindOfClass:[NSString class]] ? params[@"prevChapterId"] : nil;
     NSString *pageLangHint = [params[@"pageLangHint"] isKindOfClass:[NSString class]] ? params[@"pageLangHint"] : nil;
     BOOL skipCache = [params[@"forceRefresh"] boolValue];
+    BOOL silentPrefetch = [params[@"silentPrefetch"] boolValue];
+    BOOL sequentialContext = [params[@"sequentialContext"] boolValue] || silentPrefetch;
 
     SMTSettingsManager *settings = [[SMTSettingsManager shared] snapshotCopy];
 
@@ -1593,14 +1602,20 @@ static BOOL smt_has_vertical_bubble_wall_between(const uint8_t *rgba, int imgW, 
         return;
     }
 
-    // Configure concurrency & dense Mega-Batch packing limits according to active engine
+    // Configure Anchor-Then-Wave concurrency & focused batch sizing (prevents blind parallel batches from flipping pronouns or dropping small SFX!)
     BOOL isFreeGoogle = (settings.engineMode == SMTEngineModeFreeGoogle || ![settings hasActiveAIApiKey]);
     BOOL isLocalPCPreferred = (!isFreeGoogle && settings.preferLocalPC);
-    NSInteger maxConcurrentAI = isFreeGoogle ? 8 : (isLocalPCPreferred ? 2 : 6);
-    NSInteger megaTargetPages = isLocalPCPreferred ? 7 : 11;
-    NSInteger megaMaxBubbles  = isLocalPCPreferred ? 22 : 34;
+    NSInteger steadyMaxConcurrentAI = isFreeGoogle ? 8 : (sequentialContext ? 1 : (isLocalPCPreferred ? 2 : 3));
+    NSInteger megaTargetPages = isFreeGoogle ? 11 : 6;
+    NSInteger megaMaxBubbles  = isFreeGoogle ? 34 : 18;
+    BOOL initialAnchored = isFreeGoogle ||
+        [[SMTContextStore shared] hasEstablishedContextForComicId:normComicId
+                                                        chapterId:normChapterId
+                                                    prevChapterId:rawPrevChapterId
+                                                          pageURL:pageURL];
 
     NSLock *pipeLock = [[NSLock alloc] init];
+    __block BOOL contextAnchored = initialAnchored;
     __block NSInteger pendingOCR = (NSInteger)workSpecs.count;
     __block NSInteger pendingExpressOCR = expressTotalPending;
     __block NSInteger activeAIBatches = 0;
@@ -1668,6 +1683,7 @@ static BOOL smt_has_vertical_bubble_wall_between(const uint8_t *rgba, int imgW, 
             SMTPageTranslationContext *pCtx = [[SMTContextStore shared] preparePageContextForComicId:normComicId
                                                                                           comicTitle:comicTitle
                                                                                            chapterId:normChapterId
+                                                                                       prevChapterId:rawPrevChapterId
                                                                                            pageIndex:rp.pageIndex
                                                                                       explicitPageId:rp.canonPageId
                                                                                              pageURL:pageURL
@@ -1713,8 +1729,9 @@ static BOOL smt_has_vertical_bubble_wall_between(const uint8_t *rgba, int imgW, 
                 return;
             }
 
-            // Transition atomically from activeAIBatches -> activeRenders BEFORE unlocking so checkFinishIfIdle never fires early!
+            // Transition atomically from activeAIBatches -> activeRenders AND unlock full wave parallelism once first batch commits pronouns!
             [pipeLock lock];
+            contextAnchored = YES;
             activeRenders += (NSInteger)batchPages.count;
             activeAIBatches = MAX(0, activeAIBatches - 1);
             [pipeLock unlock];
@@ -1779,8 +1796,9 @@ static BOOL smt_has_vertical_bubble_wall_between(const uint8_t *rgba, int imgW, 
         BOOL needShortCoalesceTimer = NO;
 
         [pipeLock lock];
+        NSInteger allowedConcurrent = contextAnchored ? steadyMaxConcurrentAI : 1;
         // 1. Express Viewport Pages ALWAYS flush immediately (zero waiting for off-screen slices!)
-        while (expressBuf.count > 0 && activeAIBatches < maxConcurrentAI + 1) {
+        while (expressBuf.count > 0 && activeAIBatches < (contextAnchored ? (allowedConcurrent + 1) : 1)) {
             if (expressBuf.count < 2 && pendingExpressOCR > 0 && !forceCoalesceFlush) {
                 needShortCoalesceTimer = YES;
                 break;
@@ -1795,14 +1813,14 @@ static BOOL smt_has_vertical_bubble_wall_between(const uint8_t *rgba, int imgW, 
             [batchesToLaunch addObject:slice];
         }
 
-        // 2. Dense Mega-Batches (packs up to 11 text-bearing slices = ~35 raw webtoon slices into ONE single LLM call!)
+        // 2. Context-Coherent Wave Batches (packs up to 6 text-bearing slices / 18 bubbles per LLM call so Thinking never drops small bubbles!)
         if (megaBuf.count > 0) {
             [megaBuf sortUsingComparator:^NSComparisonResult(SMTStreamReadyPage *a, SMTStreamReadyPage *b) {
                 return a.pageIndex < b.pageIndex ? NSOrderedAscending : (a.pageIndex > b.pageIndex ? NSOrderedDescending : NSOrderedSame);
             }];
         }
 
-        while (megaBuf.count > 0 && activeAIBatches < maxConcurrentAI) {
+        while (megaBuf.count > 0 && activeAIBatches < allowedConcurrent) {
             NSInteger candBubbles = 0;
             NSUInteger takeCount = 0;
             for (NSUInteger k = 0; k < megaBuf.count && (NSInteger)k < megaTargetPages; k++) {
