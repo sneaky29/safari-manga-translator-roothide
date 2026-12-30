@@ -633,6 +633,15 @@ static int smt_hex_nibble(char c) {
 + (NSString *)buildUserPromptForBatchUnits:(NSArray<SMTBatchPageUnit *> *)units
                            outExpectedId:(NSString * _Nonnull * _Nonnull)outExpectedId {
     SMTPageTranslationContext *firstCtx = units.firstObject.pageContext;
+    NSMutableArray<NSString *> *allBatchSourceTexts = [NSMutableArray array];
+    for (SMTBatchPageUnit *u in units) {
+        for (SMTTextBlock *b in u.blocks) {
+            if (b.sourceText.length > 0) [allBatchSourceTexts addObject:b.sourceText];
+        }
+    }
+    NSString *oneDriveGlossaryRules = [[SMTOneDriveGlossary shared] buildMatchedPromptRulesForTexts:allBatchSourceTexts
+                                                                                           maxRules:45];
+
     if (units.count == 1) {
         SMTBatchPageUnit *u = units.firstObject;
         *outExpectedId = u.pageContext.pageId;
@@ -648,7 +657,11 @@ static int smt_hex_nibble(char c) {
         };
         NSString *jsonStr = [[NSString alloc] initWithData:[NSJSONSerialization dataWithJSONObject:inputObj options:0 error:nil]
                                                   encoding:NSUTF8StringEncoding] ?: @"{}";
-        NSMutableString *msg = [NSMutableString stringWithCapacity:jsonStr.length + firstCtx.slidingWindowReference.length + 96];
+        NSMutableString *msg = [NSMutableString stringWithCapacity:jsonStr.length + firstCtx.slidingWindowReference.length + oneDriveGlossaryRules.length + 120];
+        if (oneDriveGlossaryRules.length > 0) {
+            [msg appendString:oneDriveGlossaryRules];
+            [msg appendString:@"\n\n"];
+        }
         if (firstCtx.slidingWindowReference.length > 0) {
             [msg appendString:firstCtx.slidingWindowReference];
             [msg appendString:@"\n"];
@@ -682,7 +695,11 @@ static int smt_hex_nibble(char c) {
     NSString *jsonStr = [[NSString alloc] initWithData:[NSJSONSerialization dataWithJSONObject:batchInput options:0 error:nil]
                                               encoding:NSUTF8StringEncoding] ?: @"{}";
 
-    NSMutableString *msg = [NSMutableString stringWithCapacity:jsonStr.length + firstCtx.slidingWindowReference.length + 120];
+    NSMutableString *msg = [NSMutableString stringWithCapacity:jsonStr.length + firstCtx.slidingWindowReference.length + oneDriveGlossaryRules.length + 140];
+    if (oneDriveGlossaryRules.length > 0) {
+        [msg appendString:oneDriveGlossaryRules];
+        [msg appendString:@"\n\n"];
+    }
     if (firstCtx.slidingWindowReference.length > 0) {
         [msg appendString:firstCtx.slidingWindowReference];
         [msg appendString:@"\n"];
@@ -1648,9 +1665,16 @@ static BOOL smt_has_cjk_or_hangul_dialogue(NSString *text) {
             NSString *s = [[blk.sourceText componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]] componentsJoinedByString:@" "];
             s = [s stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
             if (s.length > 0) {
+                // Apply OneDrive "Kho Từ Điển" directly after OCR / right before Free Google Translate!
+                BOOL exactHit = NO;
+                NSString *preReplaced = [[SMTOneDriveGlossary shared] applyPreEngineReplacementsToSourceText:s outExactHit:&exactHit];
+                if (exactHit && preReplaced.length > 0) {
+                    blk.translatedText = preReplaced;
+                    continue;
+                }
                 NSUInteger localIdx = nonEmptyBlocks.count;
                 [nonEmptyBlocks addObject:blk];
-                [anchoredLines addObject:[NSString stringWithFormat:@"[#%lu] %@", (unsigned long)localIdx, s]];
+                [anchoredLines addObject:[NSString stringWithFormat:@"[#%lu] %@", (unsigned long)localIdx, preReplaced]];
             }
         }
     }

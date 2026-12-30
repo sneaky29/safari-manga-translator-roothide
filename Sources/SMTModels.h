@@ -117,4 +117,24 @@ typedef NS_ENUM(NSInteger, SMTOCRCacheHitType) {
 - (void)clearCache;
 @end
 
+/// Live OneDrive "Kho Từ Điển" (.txt) Glossary Manager — merges sorted .txt files (later files overwrite earlier keys)
+/// and applies terms immediately after OCR / right before AI & Google translation engines without page reload!
+@interface SMTOneDriveGlossary : NSObject
++ (instancetype)shared;
+
+- (NSUInteger)entryCount;
+- (NSUInteger)fileCount;
+- (NSString *)glossaryFingerprint;
+- (NSDictionary *)statusDictionary;
+
+- (void)syncFromOneDriveServerWithSettings:(SMTSettingsManager *)settings
+                                completion:(void (^)(NSDictionary *result))completion;
+
+- (nullable NSString *)exactTranslationForBubbleText:(NSString *)rawSourceText;
+- (NSString *)applyPreEngineReplacementsToSourceText:(NSString *)rawSourceText
+                                         outExactHit:(BOOL * _Nullable)outExactHit;
+- (NSString *)buildMatchedPromptRulesForTexts:(NSArray<NSString *> *)sourceTexts
+                                     maxRules:(NSUInteger)maxRules;
+@end
+
 NS_ASSUME_NONNULL_END

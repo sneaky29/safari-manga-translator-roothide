@@ -6,7 +6,7 @@ static NSString * const kSMTDefaultSybilBase      = @"https://api.hub.sybil.com/
 static NSString * const kSMTDefaultTeamSocloBase  = @"https://gpt.teamsoclo.site/v1";
 static NSString * const kSMTDefaultOpenRouterBase = @"https://openrouter.ai/api/v1";
 static NSString * const kSMTDefaultXAIBase        = @"https://api.x.ai/v1";
-static NSString * const kSMTDefaultLocalPCBase    = @"http://192.168.1.100:11434/v1";
+static NSString * const kSMTDefaultLocalPCBase    = @"http://192.168.101.5:11434/v1";
 
 @implementation SMTTextBlock
 
@@ -617,11 +617,13 @@ static NSString *smt_normalize_multi_key_string(id val) {
         provider = [provider stringByAppendingString:@"+localpc"];
     }
     NSString *ctxFp = (effectiveMode == SMTEngineModeFreeGoogle) ? @"none" : (contextFingerprint ?: @"default");
-    NSString *raw = [NSString stringWithFormat:@"v7|c=%@|ch=%@|img=%@|ctx=%@|m=%ld|prov=%@|model=%@|lang=%@|uc=%d|fs=%.2f|sfx=%d",
+    NSString *glossFp = [[SMTOneDriveGlossary shared] glossaryFingerprint];
+    NSString *raw = [NSString stringWithFormat:@"v7|c=%@|ch=%@|img=%@|ctx=%@|gf=%@|m=%ld|prov=%@|model=%@|lang=%@|uc=%d|fs=%.2f|sfx=%d",
                      comicId ?: @"",
                      chapterId ?: @"",
                      imageID ?: @"",
                      ctxFp,
+                     glossFp,
                      (long)effectiveMode,
                      provider,
                      model,
@@ -854,6 +856,400 @@ static NSString *smt_normalize_multi_key_string(id val) {
     dispatch_async(_persistQueue, ^{
         [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
     });
+}
+
+@end
+
+#pragma mark - SMTOneDriveGlossary (Live OneDrive "Kho Từ Điển" .txt Merger & Pre-Engine Applicator)
+
+@implementation SMTOneDriveGlossary {
+    NSLock *_lock;
+    NSDictionary<NSString *, NSString *> *_entries;
+    NSArray<NSString *> *_sortedMultiCharKeysDesc;
+    NSString *_fingerprint;
+    NSUInteger _fileCount;
+    NSString *_folderPath;
+    NSString *_updatedAt;
+    NSString *_cacheFilePath;
+    NSURLSession *_syncSession;
+}
+
++ (instancetype)shared {
+    static SMTOneDriveGlossary *instance = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        instance = [[SMTOneDriveGlossary alloc] init];
+    });
+    return instance;
+}
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _lock = [[NSLock alloc] init];
+        _entries = @{};
+        _sortedMultiCharKeysDesc = @[];
+        _fingerprint = @"empty";
+        _fileCount = 0;
+        _folderPath = @"";
+        _updatedAt = @"";
+
+        NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+        cfg.timeoutIntervalForRequest = 3.5;
+        cfg.timeoutIntervalForResource = 5.0;
+        _syncSession = [NSURLSession sessionWithConfiguration:cfg];
+
+        NSString *dir = [NSTemporaryDirectory() stringByAppendingPathComponent:@"SMTOneDriveGlossaryV1"];
+        [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+        _cacheFilePath = [dir stringByAppendingPathComponent:@"merged_glossary.json"];
+        [self loadPersistedGlossaryFromDisk];
+    }
+    return self;
+}
+
+- (void)applyMergedDictionaryLocked:(NSDictionary<NSString *, NSString *> *)rawDict
+                          fileCount:(NSUInteger)fileCount
+                         folderPath:(nullable NSString *)folderPath
+                          updatedAt:(nullable NSString *)updatedAt {
+    NSMutableDictionary<NSString *, NSString *> *clean = [NSMutableDictionary dictionaryWithCapacity:rawDict.count];
+    NSMutableArray<NSString *> *multiKeys = [NSMutableArray arrayWithCapacity:rawDict.count];
+
+    for (id kObj in rawDict) {
+        if (![kObj isKindOfClass:[NSString class]]) continue;
+        NSString *k = [(NSString *)kObj stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (k.length == 0) continue;
+        id vObj = rawDict[kObj];
+        NSString *v = [vObj isKindOfClass:[NSString class]]
+            ? [(NSString *)vObj stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]
+            : @"";
+        clean[k] = v;
+        if (k.length >= 2) {
+            [multiKeys addObject:k];
+        }
+    }
+
+    // Sort longest keys first so multi-word phrases ("세게 박아줘", "개새끼", "질내사정 해") match before shorter substrings!
+    [multiKeys sortUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
+        if (a.length != b.length) {
+            return a.length > b.length ? NSOrderedAscending : NSOrderedDescending;
+        }
+        return [a compare:b];
+    }];
+
+    NSArray<NSString *> *sortedAllKeys = [clean.allKeys sortedArrayUsingSelector:@selector(compare:)];
+    NSMutableString *fpRaw = [NSMutableString stringWithCapacity:sortedAllKeys.count * 12];
+    for (NSString *sk in sortedAllKeys) {
+        [fpRaw appendFormat:@"%@=%@\n", sk, clean[sk]];
+    }
+    NSString *fp = clean.count > 0 ? [[SMTImageCache sha256:fpRaw] substringToIndex:10] : @"empty";
+
+    [_lock lock];
+    _entries = [clean copy];
+    _sortedMultiCharKeysDesc = [multiKeys copy];
+    _fingerprint = fp;
+    _fileCount = fileCount;
+    _folderPath = [folderPath ?: @"" copy];
+    _updatedAt = [updatedAt ?: @"" copy];
+    [_lock unlock];
+}
+
+- (void)loadPersistedGlossaryFromDisk {
+    NSData *data = [NSData dataWithContentsOfFile:_cacheFilePath];
+    if (data.length == 0) return;
+    id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    if (![json isKindOfClass:[NSDictionary class]]) return;
+    NSDictionary *d = (NSDictionary *)json;
+    if ([d[@"dictionary"] isKindOfClass:[NSDictionary class]]) {
+        [self applyMergedDictionaryLocked:d[@"dictionary"]
+                                fileCount:[d[@"fileCount"] unsignedIntegerValue]
+                               folderPath:[d[@"folderPath"] isKindOfClass:[NSString class]] ? d[@"folderPath"] : @""
+                                updatedAt:[d[@"updatedAt"] isKindOfClass:[NSString class]] ? d[@"updatedAt"] : @""];
+    }
+}
+
+- (NSUInteger)entryCount {
+    [_lock lock];
+    NSUInteger c = _entries.count;
+    [_lock unlock];
+    return c;
+}
+
+- (NSUInteger)fileCount {
+    [_lock lock];
+    NSUInteger c = _fileCount;
+    [_lock unlock];
+    return c;
+}
+
+- (NSString *)glossaryFingerprint {
+    [_lock lock];
+    NSString *fp = [_fingerprint copy];
+    [_lock unlock];
+    return fp ?: @"empty";
+}
+
+- (NSDictionary *)statusDictionary {
+    [_lock lock];
+    NSDictionary *st = @{
+        @"entryCount": @(_entries.count),
+        @"fileCount": @(_fileCount),
+        @"folderPath": _folderPath ?: @"",
+        @"updatedAt": _updatedAt ?: @"",
+        @"fingerprint": _fingerprint ?: @"empty"
+    };
+    [_lock unlock];
+    return st;
+}
+
++ (nullable NSString *)extractHostFromBaseURL:(nullable NSString *)rawURL {
+    NSString *s = [(rawURL ?: @"") stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (s.length == 0) return nil;
+    if (![s hasPrefix:@"http://"] && ![s hasPrefix:@"https://"]) {
+        s = [@"http://" stringByAppendingString:s];
+    }
+    NSURL *u = [NSURL URLWithString:s];
+    return u.host.length > 0 ? u.host : nil;
+}
+
+- (void)syncFromOneDriveServerWithSettings:(SMTSettingsManager *)settings
+                                completion:(void (^)(NSDictionary *result))completion {
+    NSMutableArray<NSString *> *hosts = [NSMutableArray array];
+    NSString *pcHost = [SMTOneDriveGlossary extractHostFromBaseURL:settings.localPCBaseURL];
+    if (pcHost.length > 0 && ![hosts containsObject:pcHost]) {
+        [hosts addObject:pcHost];
+    }
+    if (![hosts containsObject:@"192.168.101.5"]) {
+        [hosts addObject:@"192.168.101.5"];
+    }
+    NSString *customHost = [SMTOneDriveGlossary extractHostFromBaseURL:settings.customApiBaseURL];
+    if (customHost.length > 0 &&
+        ([customHost hasPrefix:@"192.168."] || [customHost hasPrefix:@"10."] || [customHost hasPrefix:@"172."]) &&
+        ![hosts containsObject:customHost]) {
+        [hosts addObject:customHost];
+    }
+
+    [self probeGlossaryHostAtIndex:0 hosts:hosts completion:completion];
+}
+
+- (void)probeGlossaryHostAtIndex:(NSUInteger)idx
+                           hosts:(NSArray<NSString *> *)hosts
+                      completion:(void (^)(NSDictionary *result))completion {
+    if (idx >= hosts.count) {
+        NSUInteger cachedCnt = [self entryCount];
+        NSUInteger cachedFiles = [self fileCount];
+        NSString *hostHint = hosts.firstObject ?: @"192.168.101.5";
+        completion(@{
+            @"ok": @NO,
+            @"unreachable": @YES,
+            @"entryCount": @(cachedCnt),
+            @"fileCount": @(cachedFiles),
+            @"error": [NSString stringWithFormat:@"Không kết nối được tới Kho Từ Điển OneDrive trên PC (%@:11435). Hãy kiểm tra PC đang bật cùng mạng Wi-Fi!", hostHint]
+        });
+        return;
+    }
+
+    NSString *host = hosts[idx];
+    NSString *urlStr = [NSString stringWithFormat:@"http://%@:11435/glossary?t=%.0f",
+                        host, [[NSDate date] timeIntervalSince1970] * 1000.0];
+    NSURL *u = [NSURL URLWithString:urlStr];
+    if (!u) {
+        [self probeGlossaryHostAtIndex:idx + 1 hosts:hosts completion:completion];
+        return;
+    }
+
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:u
+                                                       cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                                                   timeoutInterval:3.2];
+    [req setValue:@"application/json" forHTTPHeaderField:@"Accept"];
+
+    [[_syncSession dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+        if (err || data.length == 0) {
+            [self probeGlossaryHostAtIndex:idx + 1 hosts:hosts completion:completion];
+            return;
+        }
+
+        id jsonObj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        if (![jsonObj isKindOfClass:[NSDictionary class]]) {
+            [self probeGlossaryHostAtIndex:idx + 1 hosts:hosts completion:completion];
+            return;
+        }
+
+        NSDictionary *payload = (NSDictionary *)jsonObj;
+        BOOL ok = [payload[@"ok"] boolValue];
+        if (!ok) {
+            // Server explicitly reported missing "Kho Từ Điển" directory or corrupted/empty .txt files!
+            NSString *serverErr = [payload[@"error"] isKindOfClass:[NSString class]]
+                ? payload[@"error"]
+                : @"Không đọc được thư mục Kho Từ Điển trên OneDrive.";
+            completion(@{
+                @"ok": @NO,
+                @"error": serverErr,
+                @"entryCount": @([self entryCount]),
+                @"fileCount": @([self fileCount])
+            });
+            return;
+        }
+
+        NSDictionary *dict = [payload[@"dictionary"] isKindOfClass:[NSDictionary class]] ? payload[@"dictionary"] : @{};
+        NSUInteger fCnt = [payload[@"fileCount"] respondsToSelector:@selector(unsignedIntegerValue)]
+            ? [payload[@"fileCount"] unsignedIntegerValue]
+            : 0;
+        NSUInteger overwCnt = [payload[@"overwrittenCount"] respondsToSelector:@selector(unsignedIntegerValue)]
+            ? [payload[@"overwrittenCount"] unsignedIntegerValue]
+            : 0;
+        NSString *fPath = [payload[@"folderPath"] isKindOfClass:[NSString class]] ? payload[@"folderPath"] : @"";
+        NSString *uAt = [payload[@"updatedAt"] isKindOfClass:[NSString class]] ? payload[@"updatedAt"] : @"";
+        NSString *warn = [payload[@"warning"] isKindOfClass:[NSString class]] ? payload[@"warning"] : @"";
+
+        [self applyMergedDictionaryLocked:dict fileCount:fCnt folderPath:fPath updatedAt:uAt];
+        [data writeToFile:self->_cacheFilePath atomically:YES];
+
+        completion(@{
+            @"ok": @YES,
+            @"entryCount": @([self entryCount]),
+            @"fileCount": @(fCnt),
+            @"overwrittenCount": @(overwCnt),
+            @"folderPath": fPath,
+            @"warning": warn,
+            @"fingerprint": [self glossaryFingerprint]
+        });
+    }] resume];
+}
+
+- (nullable NSString *)exactTranslationForBubbleText:(NSString *)rawSourceText {
+    NSString *trimmed = [(rawSourceText ?: @"") stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (trimmed.length == 0) return nil;
+
+    [_lock lock];
+    if (_entries.count == 0) {
+        [_lock unlock];
+        return nil;
+    }
+    NSString *direct = _entries[trimmed];
+    if (direct.length > 0) {
+        NSString *res = [direct copy];
+        [_lock unlock];
+        return res;
+    }
+
+    // Strip trailing comic punctuation (! ? . … ~ ,) while preserving it on output
+    NSCharacterSet *punctSet = [NSCharacterSet characterSetWithCharactersInString:@"!?.…~,~！？。、"];
+    NSUInteger cutIdx = trimmed.length;
+    while (cutIdx > 0 && [punctSet characterIsMember:[trimmed characterAtIndex:cutIdx - 1]]) {
+        cutIdx--;
+    }
+    if (cutIdx > 0 && cutIdx < trimmed.length) {
+        NSString *core = [[trimmed substringToIndex:cutIdx] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        NSString *suffix = [trimmed substringFromIndex:cutIdx];
+        NSString *coreHit = core.length > 0 ? _entries[core] : nil;
+        if (coreHit.length > 0) {
+            NSString *outStr = nil;
+            if (([coreHit hasSuffix:@"."] || [coreHit hasSuffix:@"…"]) &&
+                ([suffix hasPrefix:@"."] || [suffix hasPrefix:@"…"])) {
+                outStr = [coreHit copy];
+            } else {
+                outStr = [coreHit stringByAppendingString:suffix];
+            }
+            [_lock unlock];
+            return outStr;
+        }
+    }
+    [_lock unlock];
+    return nil;
+}
+
+- (NSString *)applyPreEngineReplacementsToSourceText:(NSString *)rawSourceText
+                                         outExactHit:(BOOL * _Nullable)outExactHit {
+    if (outExactHit) *outExactHit = NO;
+    if (rawSourceText.length == 0) return @"";
+
+    NSString *exact = [self exactTranslationForBubbleText:rawSourceText];
+    if (exact.length > 0) {
+        if (outExactHit) *outExactHit = YES;
+        return exact;
+    }
+
+    [_lock lock];
+    NSDictionary<NSString *, NSString *> *dict = _entries;
+    NSArray<NSString *> *sortedKeys = _sortedMultiCharKeysDesc;
+    [_lock unlock];
+
+    if (dict.count == 0 || sortedKeys.count == 0) return rawSourceText;
+
+    NSMutableString *working = [rawSourceText mutableCopy];
+    for (NSString *k in sortedKeys) {
+        NSString *v = dict[k];
+        if (v.length == 0) continue; // Never delete particles/honorifics blindly in raw text
+        if ([working rangeOfString:k].location != NSNotFound) {
+            NSString *padded = [NSString stringWithFormat:@" %@ ", v];
+            [working replaceOccurrencesOfString:k
+                                     withString:padded
+                                        options:0
+                                          range:NSMakeRange(0, working.length)];
+        }
+    }
+    return working;
+}
+
+- (NSString *)buildMatchedPromptRulesForTexts:(NSArray<NSString *> *)sourceTexts
+                                     maxRules:(NSUInteger)maxRules {
+    if (sourceTexts.count == 0 || maxRules == 0) return @"";
+
+    [_lock lock];
+    NSDictionary<NSString *, NSString *> *dict = _entries;
+    NSArray<NSString *> *sortedKeys = _sortedMultiCharKeysDesc;
+    [_lock unlock];
+
+    if (dict.count == 0) return @"";
+
+    NSMutableArray<NSString *> *matchedRules = [NSMutableArray array];
+    NSMutableSet<NSString *> *seenKeys = [NSMutableSet set];
+    NSCharacterSet *punctSet = [NSCharacterSet characterSetWithCharactersInString:@"!?.…~,~！？。、 \t\r\n"];
+
+    // 1. Exact bubble core matches (including 1-char standalone moans/interjections like "아!", "응...")
+    for (NSString *raw in sourceTexts) {
+        if (![raw isKindOfClass:[NSString class]] || raw.length == 0) continue;
+        NSString *core = [raw stringByTrimmingCharactersInSet:punctSet];
+        if (core.length > 0 && ![seenKeys containsObject:core]) {
+            NSString *val = dict[core];
+            if (val.length > 0) {
+                [seenKeys addObject:core];
+                [matchedRules addObject:[NSString stringWithFormat:@"  • %@ = %@", core, val]];
+                if (matchedRules.count >= maxRules) break;
+            }
+        }
+    }
+
+    // 2. Multi-character phrase & Korean verb-stem longest-first scan across the batch's OCR text
+    if (matchedRules.count < maxRules && sortedKeys.count > 0) {
+        NSString *joined = [sourceTexts componentsJoinedByString:@"\n"];
+        for (NSString *k in sortedKeys) {
+            if ([seenKeys containsObject:k]) continue;
+            NSString *val = dict[k];
+            if (val.length == 0) continue;
+
+            BOOL hit = ([joined rangeOfString:k].location != NSNotFound);
+            // Match conjugated Korean dictionary verbs/adjectives ending in "-다" / "-하다" (e.g. 박다->박아, 헐떡이다->헐떡이, 축축하다->축축해)
+            if (!hit && k.length >= 3 && [k hasSuffix:@"다"]) {
+                NSString *stem = ([k hasSuffix:@"하다"] && k.length >= 4)
+                    ? [k substringToIndex:k.length - 2]
+                    : [k substringToIndex:k.length - 1];
+                if (stem.length >= 2 && [joined rangeOfString:stem].location != NSNotFound) {
+                    hit = YES;
+                }
+            }
+            if (hit) {
+                [seenKeys addObject:k];
+                [matchedRules addObject:[NSString stringWithFormat:@"  • %@ = %@", k, val]];
+                if (matchedRules.count >= maxRules) break;
+            }
+        }
+    }
+
+    if (matchedRules.count == 0) return @"";
+
+    return [NSString stringWithFormat:@"[TỪ ĐIỂN KHO TỪ ĐIỂN ONEDRIVE — BẮT BUỘC DÙNG ĐÚNG 100%% CÁC NGHĨA TIẾNG VIỆT NÀY KHI DỊCH LÔ TRANG NÀY]:\n%@",
+            [matchedRules componentsJoinedByString:@"\n"]];
 }
 
 @end

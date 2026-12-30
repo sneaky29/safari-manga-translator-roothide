@@ -2295,6 +2295,10 @@
       <span id="lblTitlesBtn">📖 Dịch tên truyện & mô tả</span>
       <span class="m-sub" id="lblTitlesSub">Chọn truyện</span>
     </button>
+    <button class="m-btn" id="btnUpdateGlossary">
+      <span id="lblGlossaryBtn">📚 Cập nhật từ điển</span>
+      <span class="m-sub" id="lblGlossarySub">OneDrive</span>
+    </button>
     <button class="m-btn" id="btnWakePCQuick" style="display:none;background:rgba(59,130,246,0.22);border:1px solid rgba(96,165,250,0.4);">
       <span>💻 Đánh thức PC từ Sleep</span>
       <span class="m-sub" style="color:#93C5FD;">Wake-on-LAN</span>
@@ -2409,7 +2413,7 @@
           <div class="field">
             <label>Địa chỉ IP máy tính Windows (Ollama :11434/v1 hoặc LM Studio :1234/v1)</label>
             <div class="row">
-              <input type="text" id="inpLocalPCUrl" placeholder="http://192.168.1.100:11434/v1" autocomplete="off" />
+              <input type="text" id="inpLocalPCUrl" placeholder="http://192.168.101.5:11434/v1" autocomplete="off" />
               <button class="btn-sm" id="btnTestLocalPC" style="background:#2563EB;">🔍 Test PC</button>
             </div>
           </div>
@@ -2597,6 +2601,67 @@
   };
   let activeModalProvider = 'teamsoclo';
   let keysRevealed = false;
+  let glossaryUpdating = false;
+  let oneDriveGlossaryState = {
+    entryCount: 0,
+    fileCount: 0,
+    fingerprint: 'empty',
+  };
+
+  async function updateOneDriveGlossary(opts = {}) {
+    const manual = !!opts.manual;
+    if (glossaryUpdating) {
+      if (manual) showToast('⏳ Đang đọc Kho Từ Điển từ OneDrive...', 1800);
+      return;
+    }
+    glossaryUpdating = true;
+    updateUIState();
+    try {
+      const res = await callNative({ action: 'updateGlossary' });
+      if (res && res.ok) {
+        const prevFp = oneDriveGlossaryState.fingerprint;
+        oneDriveGlossaryState = {
+          entryCount: typeof res.entryCount === 'number' ? res.entryCount : 0,
+          fileCount: typeof res.fileCount === 'number' ? res.fileCount : 0,
+          fingerprint: res.fingerprint || 'empty',
+        };
+        if (prevFp !== oneDriveGlossaryState.fingerprint) {
+          prefetchedChapterUrls.clear();
+        }
+        if (res.warning) {
+          showToast(
+            `⚠️ Đã nạp ${oneDriveGlossaryState.entryCount} từ (${oneDriveGlossaryState.fileCount} file), lưu ý: ${res.warning}`,
+            4200
+          );
+        } else if (manual) {
+          showToast(
+            `✅ Đã cập nhật từ điển: ${oneDriveGlossaryState.entryCount} từ từ ${oneDriveGlossaryState.fileCount} file .txt (áp dụng ngay)!`,
+            3400
+          );
+        }
+      } else {
+        if (res && typeof res.entryCount === 'number') {
+          oneDriveGlossaryState.entryCount = res.entryCount;
+        }
+        if (res && typeof res.fileCount === 'number') {
+          oneDriveGlossaryState.fileCount = res.fileCount;
+        }
+        const errMsg = (res && res.error) || 'Không đọc được thư mục Kho Từ Điển trên OneDrive.';
+        if (manual) {
+          showToast('❌ ' + errMsg, 4200);
+        } else if (res && !res.unreachable && res.error) {
+          showToast('⚠️ Từ điển OneDrive: ' + errMsg, 4000);
+        }
+      }
+    } catch (_) {
+      if (manual) {
+        showToast('❌ Lỗi kết nối khi cập nhật từ điển OneDrive.', 3400);
+      }
+    } finally {
+      glossaryUpdating = false;
+      updateUIState();
+    }
+  }
 
   function renderPresetOptions(prov, currentModel, dynamicList) {
     const sel = $('selModelPreset');
@@ -2734,7 +2799,7 @@
     if (left + menuW > vw - 12) left = vw - menuW - 12;
 
     menuEl.style.left = left + 'px';
-    if (r.top > 390) {
+    if (r.top > 430) {
       menuEl.style.bottom = (vh - r.top + 10) + 'px';
       menuEl.style.top = 'auto';
     } else {
@@ -2779,6 +2844,11 @@
     $('btnTranslateTitles').classList.toggle('active-green', titleCount > 0 && !showingOriginal);
     $('lblTitlesBtn').textContent = titlesTranslating ? '⏳ Đang dịch tên truyện...' : '📖 Dịch tên truyện & mô tả';
     $('lblTitlesSub').textContent = titleCount > 0 ? `${titleCount} mục` : 'Chọn truyện';
+
+    $('btnUpdateGlossary').classList.toggle('active-green', oneDriveGlossaryState.entryCount > 0 && !glossaryUpdating);
+    $('lblGlossaryBtn').textContent = glossaryUpdating ? '⏳ Đang cập nhật từ điển...' : '📚 Cập nhật từ điển';
+    $('lblGlossarySub').textContent =
+      oneDriveGlossaryState.entryCount > 0 ? `${oneDriveGlossaryState.entryCount} từ` : 'OneDrive';
 
     const translatedCount = trackedElements.size;
     $('lblOrigCount').textContent = translatedCount > 0
@@ -2879,6 +2949,12 @@
     menuOpen = false;
     updateUIState();
     translatePageComicTitles({ manual: true, forceRefresh: false });
+  });
+
+  $('btnUpdateGlossary').addEventListener('click', () => {
+    menuOpen = false;
+    updateUIState();
+    updateOneDriveGlossary({ manual: true });
   });
 
   $('btnWakePCQuick').addEventListener('click', async () => {
@@ -3284,7 +3360,7 @@
 
     $('chkPreferLocalPC').checked = !!settings.preferLocalPC;
     $('wrapLocalPCFields').style.display = settings.preferLocalPC ? 'block' : 'none';
-    $('inpLocalPCUrl').value = settings.localPCBaseURL || 'http://192.168.1.100:11434/v1';
+    $('inpLocalPCUrl').value = settings.localPCBaseURL || 'http://192.168.101.5:11434/v1';
     $('inpLocalPCModel').value = settings.localPCModel || 'auto';
     $('inpLocalPCMac').value = settings.localPCMacAddress || '';
 
@@ -3338,7 +3414,7 @@
       customApiKey: draftKeys.custom || '',
       customModel: draftModels.custom || 'gpt-4o-mini',
       preferLocalPC: preferPC,
-      localPCBaseURL: $('inpLocalPCUrl').value.trim() || 'http://192.168.1.100:11434/v1',
+      localPCBaseURL: $('inpLocalPCUrl').value.trim() || 'http://192.168.101.5:11434/v1',
       localPCModel: $('inpLocalPCModel').value.trim() || 'auto',
       localPCMacAddress: $('inpLocalPCMac').value.trim(),
       sourceLanguage: $('selLang').value,
@@ -3374,6 +3450,13 @@
       if (res && typeof res.cacheCount === 'number') {
         $('lblCacheInfo').textContent = `Cache ảnh đã dịch: ${res.cacheCount} ảnh`;
       }
+      if (res && res.oneDriveGlossary && typeof res.oneDriveGlossary === 'object') {
+        oneDriveGlossaryState = {
+          entryCount: res.oneDriveGlossary.entryCount || 0,
+          fileCount: res.oneDriveGlossary.fileCount || 0,
+          fingerprint: res.oneDriveGlossary.fingerprint || 'empty',
+        };
+      }
     } catch (_) {}
   }
 
@@ -3384,18 +3467,20 @@
     }
   });
 
-  refreshSettingsFromNative().then(() => {
+  refreshSettingsFromNative().then(async () => {
     updateUIState();
+    // Auto-run OneDrive "Kho Từ Điển" sync once whenever the tool initializes!
+    await updateOneDriveGlossary({ manual: false });
     ensureTitleMutationObserver();
     if (settings.autoTranslateTitles !== false) {
-      scheduleAutoTitleTranslation(220);
+      scheduleAutoTitleTranslation(160);
     }
     if (settings.autoTranslateOnScroll) {
       setTimeout(() => {
         if (scanComicPanels(true).length >= 2) {
           startLiveScrollObserver();
         }
-      }, 500);
+      }, 260);
     }
   });
 })();

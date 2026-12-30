@@ -188,9 +188,21 @@ static const char kSMTAttachedControllerKey = 0;
             @"settings": [[SMTSettingsManager shared] toDictionary],
             @"storyContext": [storyCtx toDictionary],
             @"windowPageCount": @(winCount),
-            @"cacheCount": @([[SMTImageCache shared] diskCacheCount])
+            @"cacheCount": @([[SMTImageCache shared] diskCacheCount]),
+            @"oneDriveGlossary": [[SMTOneDriveGlossary shared] statusDictionary]
         };
         replyHandler(resp, nil);
+        return;
+    }
+
+    if ([action isEqualToString:@"updateGlossary"]) {
+        SMTSettingsManager *snap = [[SMTSettingsManager shared] snapshotCopy];
+        [[SMTOneDriveGlossary shared] syncFromOneDriveServerWithSettings:snap
+                                                              completion:^(NSDictionary *res) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                replyHandler(res ?: @{@"ok": @NO, @"error": @"Không thể cập nhật từ điển OneDrive."}, nil);
+            });
+        }];
         return;
     }
 
